@@ -760,20 +760,25 @@ def create_connector_controllers(get_db_connection):
                 
                 driver_escaped = selected_driver.replace(" ", "+")
                 
+                base_params = f"driver={driver_escaped}&TrustServerCertificate=yes"
+                if selected_driver == "FreeTDS":
+                    base_params = f"tds_version=7.4&{base_params}"
+
                 if username:
-                    if selected_driver == "FreeTDS":
-                        uri = f"mssql+pyodbc://{username}:{safe_password}@{target_host}{port_str}/{database}?driver={driver_escaped}&tds_version=7.4&Encrypt=no&TrustServerCertificate=yes"
-                    else:
-                        uri = f"mssql+pyodbc://{username}:{safe_password}@{target_host}{port_str}/{database}?driver={driver_escaped}&Encrypt=no&TrustServerCertificate=yes"
+                    uri_base = f"mssql+pyodbc://{username}:{safe_password}@{target_host}{port_str}/{database}?{base_params}"
                 else:
-                    if selected_driver == "FreeTDS":
-                        uri = f"mssql+pyodbc://@{target_host}{port_str}/{database}?driver={driver_escaped}&tds_version=7.4&Encrypt=no&TrustServerCertificate=yes&Trusted_Connection=yes"
-                    else:
-                        uri = f"mssql+pyodbc://@{target_host}{port_str}/{database}?driver={driver_escaped}&Encrypt=no&TrustServerCertificate=yes&Trusted_Connection=yes"
-                
-                engine = create_engine(uri)
-                with engine.connect() as conn:
-                    conn.execute(text("SELECT 1"))
+                    uri_base = f"mssql+pyodbc://@{target_host}{port_str}/{database}?{base_params}&Trusted_Connection=yes"
+
+                uri = f"{uri_base}&Encrypt=no"
+                try:
+                    engine = create_engine(uri)
+                    with engine.connect() as conn:
+                        conn.execute(text("SELECT 1"))
+                except Exception:
+                    uri = f"{uri_base}&Encrypt=yes"
+                    engine = create_engine(uri)
+                    with engine.connect() as conn:
+                        conn.execute(text("SELECT 1"))
             elif db_type in ['postgresql', 'postgres']:
                 schema = data.get('schema')
                 if schema:
