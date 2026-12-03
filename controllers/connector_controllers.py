@@ -769,16 +769,71 @@ def create_connector_controllers(get_db_connection):
                 else:
                     uri_base = f"mssql+pyodbc://@{target_host}{port_str}/{database}?{base_params}&Trusted_Connection=yes"
 
-                uri = f"{uri_base}&Encrypt=no"
+                uri_no = f"{uri_base}&Encrypt=no"
+                uri_yes = f"{uri_base}&Encrypt=yes"
+                engine = None
                 try:
-                    engine = create_engine(uri)
+                    engine = create_engine(uri_no)
                     with engine.connect() as conn:
                         conn.execute(text("SELECT 1"))
-                except Exception:
-                    uri = f"{uri_base}&Encrypt=yes"
-                    engine = create_engine(uri)
-                    with engine.connect() as conn:
-                        conn.execute(text("SELECT 1"))
+                except Exception as first_err:
+                    if engine is not None:
+                        engine.dispose()
+                    try:
+                        engine = create_engine(uri_yes)
+                        with engine.connect() as conn:
+                            conn.execute(text("SELECT 1"))
+                    except Exception as ssl_err:
+                        if engine is not None:
+                            engine.dispose()
+                        if "0A000102" not in str(ssl_err) and "0A000102" not in str(first_err):
+                            raise
+                        import os
+                        import sys
+                        import tempfile
+                        import subprocess
+                        cnf = (
+                            "openssl_conf = openssl_init\n"
+                            "[openssl_init]\n"
+                            "ssl_conf = ssl_sect\n"
+                            "[ssl_sect]\n"
+                            "system_default = system_default_sect\n"
+                            "[system_default_sect]\n"
+                            "MinProtocol = TLSv1\n"
+                            "CipherString = DEFAULT@SECLEVEL=0\n"
+                        )
+                        tmp_path = None
+                        try:
+                            with tempfile.NamedTemporaryFile("w", suffix=".cnf", delete=False) as tf:
+                                tf.write(cnf)
+                                tmp_path = tf.name
+                            env = {**os.environ, "OPENSSL_CONF": tmp_path}
+                            sub_err = None
+                            for candidate_uri in (uri_no, uri_yes):
+                                env["_MSSQL_URI"] = candidate_uri
+                                res = subprocess.run(
+                                    [
+                                        sys.executable,
+                                        "-c",
+                                        "import os; from sqlalchemy import create_engine, text; "
+                                        "e = create_engine(os.environ['_MSSQL_URI']); "
+                                        "c = e.connect(); c.execute(text('SELECT 1')); c.close(); e.dispose()",
+                                    ],
+                                    env=env,
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=15,
+                                )
+                                if res.returncode == 0:
+                                    engine = create_engine(candidate_uri)
+                                    sub_err = None
+                                    break
+                                sub_err = (res.stderr or res.stdout).strip() or str(ssl_err)
+                            if sub_err:
+                                raise Exception(sub_err)
+                        finally:
+                            if tmp_path and os.path.exists(tmp_path):
+                                os.remove(tmp_path)
             elif db_type in ['postgresql', 'postgres']:
                 schema = data.get('schema')
                 if schema:
