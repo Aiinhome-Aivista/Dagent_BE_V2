@@ -748,7 +748,7 @@ def create_connector_controllers(get_db_connection):
                 if platform.system() == "Windows":
                     preferred_drivers = ["ODBC Driver 17 for SQL Server", "ODBC Driver 18 for SQL Server", "SQL Server"]
                 else:
-                    preferred_drivers = ["FreeTDS", "ODBC Driver 17 for SQL Server", "ODBC Driver 18 for SQL Server", "SQL Server"]
+                    preferred_drivers = ["ODBC Driver 18 for SQL Server", "ODBC Driver 17 for SQL Server", "FreeTDS", "SQL Server"]
                 selected_driver = None
                 for p in preferred_drivers:
                     if p in drivers:
