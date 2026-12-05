@@ -154,7 +154,7 @@ def mssql_to_mysql_type(data_type, char_len=None):
         return 'FLOAT'
     elif dt in ['decimal', 'numeric', 'money', 'smallmoney']:
         return 'DECIMAL(20, 6)'
-    elif dt in ['datetime', 'datetime2', 'smalldatetime']:
+    elif dt in ['datetime', 'datetime2', 'smalldatetime', 'datetimeoffset']:
         return 'DATETIME'
     elif dt == 'date':
         return 'DATE'
@@ -678,6 +678,19 @@ def sync_external_database(user_id, connection_id, session_id):
             conn_str += ";TDS_Version=7.4"
             
         source_conn = pyodbc.connect(conn_str, autocommit=True)
+
+        import struct
+        from datetime import datetime
+
+        def _handle_datetimeoffset(dto_value):
+            if dto_value is None:
+                return None
+            if isinstance(dto_value, (bytes, bytearray)) and len(dto_value) == 20:
+                tup = struct.unpack("<6hI2h", dto_value)
+                return datetime(tup[0], tup[1], tup[2], tup[3], tup[4], tup[5], tup[6] // 1000)
+            return dto_value.decode("utf-8", errors="ignore") if isinstance(dto_value, (bytes, bytearray)) else dto_value
+
+        source_conn.add_output_converter(-155, _handle_datetimeoffset)
     else:
         tunnel = None
         db_host = external_db["host"]
