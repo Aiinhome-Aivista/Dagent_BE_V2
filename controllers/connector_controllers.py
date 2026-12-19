@@ -1530,6 +1530,16 @@ def get_user_workspaces_simple(get_db_connection):
             cursor.execute(query)
         workspaces = cursor.fetchall()
 
+        # Safely attach sync_schedule_enabled (defaults to 0 if column hasn't been added yet)
+        try:
+            cursor.execute("SELECT id, COALESCE(sync_schedule_enabled, 0) AS sync_schedule_enabled FROM workspaces")
+            flag_map = {r["id"]: int(r["sync_schedule_enabled"] or 0) for r in cursor.fetchall()}
+            for w in workspaces:
+                w["sync_schedule_enabled"] = flag_map.get(w["id"], 0)
+        except Exception:
+            for w in workspaces:
+                w["sync_schedule_enabled"] = 0
+
         cursor.close()
         db_conn.close()
 

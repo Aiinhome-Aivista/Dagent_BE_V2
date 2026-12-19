@@ -435,12 +435,12 @@ def _sync_kgraph_to_arango(allocated_db_name, verified_graph):
     session_id = None
     target_arango_db = None
     try:
-        with conn.cursor(dictionary=True) as cur:
+        with conn.cursor() as cur:
             cur.execute("SELECT session_id, workspace_arango_db FROM workspaces WHERE workspace_db = %s", (allocated_db_name,))
             row = cur.fetchone()
             if row:
-                session_id = row["session_id"]
-                target_arango_db = row["workspace_arango_db"]
+                session_id = row[0]
+                target_arango_db = row[1]
     except Exception as e:
         print(f"[KGRAPH] failed to get session_id for Arango sync: {e}")
     finally:

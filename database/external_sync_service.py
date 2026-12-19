@@ -1086,6 +1086,71 @@ def sync_external_database(user_id, connection_id, session_id):
     }
 
  
+def _connect_mssql_pyodbc(external_db):
+    """Connect to an MSSQL database via pyodbc (with optional SSH tunnel)."""
+    import platform
+    import struct
+    from datetime import datetime
+    import pyodbc
+
+    tunnel = None
+    db_host = external_db["host"]
+    db_port = external_db.get("port", 1433)
+
+    if external_db.get("ssh_host"):
+        from sshtunnel import SSHTunnelForwarder
+        tunnel = SSHTunnelForwarder(
+            (external_db["ssh_host"], int(external_db.get("ssh_port", 22))),
+            ssh_username=external_db.get("ssh_username"),
+            ssh_password=external_db.get("ssh_password"),
+            ssh_pkey=external_db.get("ssh_key_file"),
+            remote_bind_address=(
+                external_db.get("remote_mysql_host", external_db["host"]),
+                int(external_db.get("remote_mysql_port", db_port)),
+            ),
+        )
+        tunnel.start()
+        db_host = "127.0.0.1"
+        db_port = tunnel.local_bind_port
+
+    drivers = pyodbc.drivers()
+    if platform.system() == "Windows":
+        preferred_drivers = ["ODBC Driver 17 for SQL Server", "ODBC Driver 18 for SQL Server", "SQL Server"]
+    else:
+        preferred_drivers = ["FreeTDS", "ODBC Driver 17 for SQL Server", "ODBC Driver 18 for SQL Server", "SQL Server"]
+
+    selected_driver = next((p for p in preferred_drivers if p in drivers), None)
+    if not selected_driver:
+        selected_driver = drivers[0] if drivers else "SQL Server"
+
+    if external_db.get("username"):
+        conn_str = (
+            f"DRIVER={{{selected_driver}}};SERVER={db_host},{db_port};"
+            f"DATABASE={external_db['database']};UID={external_db['username']};"
+            f"PWD={external_db.get('password', '')};Encrypt=no;TrustServerCertificate=yes"
+        )
+    else:
+        conn_str = (
+            f"DRIVER={{{selected_driver}}};SERVER={db_host},{db_port};"
+            f"DATABASE={external_db['database']};Trusted_Connection=yes;Encrypt=no;TrustServerCertificate=yes"
+        )
+    if selected_driver == "FreeTDS":
+        conn_str += ";TDS_Version=7.4"
+
+    source_conn = pyodbc.connect(conn_str, autocommit=True)
+
+    def _handle_datetimeoffset(dto_value):
+        if dto_value is None:
+            return None
+        if isinstance(dto_value, (bytes, bytearray)) and len(dto_value) == 20:
+            tup = struct.unpack("<6hI2h", dto_value)
+            return datetime(tup[0], tup[1], tup[2], tup[3], tup[4], tup[5], tup[6] // 1000)
+        return dto_value.decode("utf-8", errors="ignore") if isinstance(dto_value, (bytes, bytearray)) else dto_value
+
+    source_conn.add_output_converter(-155, _handle_datetimeoffset)
+    return source_conn, tunnel
+
+
 def apply_external_sync(user_id, connection_id, session_id, table):
     tunnel = None
     # fetch credential from database_credential table
@@ -1170,7 +1235,6 @@ def apply_external_sync(user_id, connection_id, session_id, table):
     if db_type == 'tally':
         # Logic to insert Tally's XML data directly into MySQL
         from database.tally_connector import fetch_tally_data
-        import json
         
         target_host = external_db.get("host")
         port = external_db.get("port")
@@ -1291,35 +1355,7 @@ def apply_external_sync(user_id, connection_id, session_id, table):
         source_conn.autocommit = True
 
     elif db_type == "mssql":
-        # pyrefly: ignore [missing-import]
-        import pymssql
-        db_host = external_db["host"]
-        db_port = external_db.get("port", 1433)
-        
-        if external_db.get("ssh_host"):
-            from sshtunnel import SSHTunnelForwarder
-            tunnel = SSHTunnelForwarder(
-                (external_db["ssh_host"], int(external_db.get("ssh_port", 22))),
-                ssh_username=external_db.get("ssh_username"),
-                ssh_password=external_db.get("ssh_password"),
-                ssh_pkey=external_db.get("ssh_key_file"),
-                remote_bind_address=(external_db.get("remote_mysql_host", external_db["host"]), int(external_db.get("remote_mysql_port", db_port)))
-            )
-            tunnel.start()
-            db_host = "127.0.0.1"
-            db_port = tunnel.local_bind_port
-
-        conn_kwargs = {
-            "server": db_host,
-            "port": str(db_port),
-            "database": external_db["database"]
-        }
-        if external_db.get("username"):
-            conn_kwargs["user"] = external_db["username"]
-            conn_kwargs["password"] = external_db.get("password", "")
-
-        source_conn = pymssql.connect(**conn_kwargs)
-        source_conn.autocommit(True)
+        source_conn, tunnel = _connect_mssql_pyodbc(external_db)
 
     else:
         db_host = external_db["host"]
@@ -1520,7 +1556,6 @@ def apply_bulk_external_sync(user_id, connection_id, session_id, tables, action)
     if db_type == 'tally':
         # Logic to insert Tally's XML data directly into MySQL
         from database.tally_connector import fetch_tally_data
-        import json
         
         target_host = external_db.get("host")
         port = external_db.get("port")
@@ -1643,35 +1678,7 @@ def apply_bulk_external_sync(user_id, connection_id, session_id, tables, action)
         source_conn.autocommit = True
 
     elif db_type == "mssql":
-        # pyrefly: ignore [missing-import]
-        import pymssql
-        db_host = external_db["host"]
-        db_port = external_db.get("port", 1433)
-        
-        if external_db.get("ssh_host"):
-            from sshtunnel import SSHTunnelForwarder
-            tunnel = SSHTunnelForwarder(
-                (external_db["ssh_host"], int(external_db.get("ssh_port", 22))),
-                ssh_username=external_db.get("ssh_username"),
-                ssh_password=external_db.get("ssh_password"),
-                ssh_pkey=external_db.get("ssh_key_file"),
-                remote_bind_address=(external_db.get("remote_mysql_host", external_db["host"]), int(external_db.get("remote_mysql_port", db_port)))
-            )
-            tunnel.start()
-            db_host = "127.0.0.1"
-            db_port = tunnel.local_bind_port
-
-        conn_kwargs = {
-            "server": db_host,
-            "port": str(db_port),
-            "database": external_db["database"]
-        }
-        if external_db.get("username"):
-            conn_kwargs["user"] = external_db["username"]
-            conn_kwargs["password"] = external_db.get("password", "")
-
-        source_conn = pymssql.connect(**conn_kwargs)
-        source_conn.autocommit(True)
+        source_conn, tunnel = _connect_mssql_pyodbc(external_db)
 
     else:
         db_host = external_db["host"]
@@ -1825,7 +1832,11 @@ def apply_bulk_external_sync(user_id, connection_id, session_id, tables, action)
 
                         if source_count > target_count:
                             offset = target_count
-                            limit_str = f"LIMIT {source_count-offset} OFFSET {offset}"
+                            fetch_count = source_count - offset
+                            if db_type == "mssql":
+                                limit_str = f"ORDER BY (SELECT NULL) OFFSET {offset} ROWS FETCH NEXT {fetch_count} ROWS ONLY"
+                            else:
+                                limit_str = f"LIMIT {fetch_count} OFFSET {offset}"
                             col_list = get_source_columns_list(source_cursor, original_table, db_type, active_schema)
                             source_col_str = get_quoted_columns(col_list, db_type)
                             target_col_str = get_target_quoted_columns(col_list)

@@ -1042,6 +1042,61 @@ def api_store_hub_data():
     return store_hub_data_controller(get_db_connection)
 
 
+# ==========================================
+# Workspace Incremental Sync Schedules API
+# ==========================================
+from controllers.sync_schedule_controller import (
+    create_sync_schedule_controller,
+    get_sync_schedules_controller,
+    update_sync_schedule_controller,
+    delete_sync_schedule_controller,
+    run_sync_schedule_now_controller,
+    get_sync_snapshots_controller,
+    get_sync_schedule_access_controller,
+    admin_toggle_workspace_sync_schedule_controller,
+)
+from database.sync_schedule_service import init_sync_scheduler
+
+
+@app.route("/api/sync-schedules", methods=["GET"])
+def api_get_sync_schedules():
+    return get_sync_schedules_controller()
+
+
+@app.route("/api/sync-schedules", methods=["POST"])
+def api_create_sync_schedule():
+    return create_sync_schedule_controller()
+
+
+@app.route("/api/sync-schedules/<int:schedule_id>", methods=["PUT"])
+def api_update_sync_schedule(schedule_id):
+    return update_sync_schedule_controller(schedule_id)
+
+
+@app.route("/api/sync-schedules/<int:schedule_id>", methods=["DELETE"])
+def api_delete_sync_schedule(schedule_id):
+    return delete_sync_schedule_controller(schedule_id)
+
+
+@app.route("/api/sync-schedules/<int:schedule_id>/run-now", methods=["POST"])
+def api_run_sync_schedule_now(schedule_id):
+    return run_sync_schedule_now_controller(schedule_id)
+
+
+@app.route("/api/sync-schedules/<int:schedule_id>/snapshots", methods=["GET"])
+def api_get_sync_snapshots(schedule_id):
+    return get_sync_snapshots_controller(schedule_id)
+
+
+@app.route("/api/sync-schedules/access", methods=["GET"])
+def api_get_sync_schedule_access():
+    return get_sync_schedule_access_controller()
+
+
+@app.route("/api/admin/workspaces/<int:workspace_id>/sync-schedule-toggle", methods=["PUT"])
+def api_admin_toggle_workspace_sync_schedule(workspace_id):
+    return admin_toggle_workspace_sync_schedule_controller(workspace_id)
+
 
 if __name__ == '__main__':
     # Start APScheduler
@@ -1052,6 +1107,7 @@ if __name__ == '__main__':
     scheduler.add_job(func=cleanup_audit_memory_chats, trigger="cron", hour=0, minute=0)
     
     scheduler.start()
+    init_sync_scheduler(scheduler)
 
 
-    app.run(host="0.0.0.0", port=3020, debug=True, use_reloader=False)
+    app.run(host="0.0.0.0", port=3019, debug=True, use_reloader=False)
