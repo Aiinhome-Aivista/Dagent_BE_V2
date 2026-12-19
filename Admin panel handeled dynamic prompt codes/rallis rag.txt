@@ -1,0 +1,1631 @@
+import re, json, time, hashlib, math, uuid, mysql.connector, threading, os
+from collections import defaultdict
+from datetime import date, datetime
+from flask import request, jsonify
+from database.config import MYSQL_CONFIG
+from model.llm_client import call_llm_chat
+
+CHROMA_PERSIST_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "chroma_store"
+)
+os.makedirs(CHROMA_PERSIST_DIR, exist_ok=True)
+
+MAX_ROWS      = 60
+TOP_K         = 50
+CACHE_TTL     = 1800
+MAX_CTX_CHARS = 10000
+
+_META_CACHE = {}
+_CACHE      = {}
+_CLIENTS    = {}
+_LOCKS      = {}
+
+_FOLLOWUP_CYCLE = ["What", "Where", "Why"]
+_TURN_COUNTER   = {}
+
+# Operational/metadata tables from Tally sync — exclude dynamically (exact or <db>_* prefix)
+SKIP_TABLES = {"sync_config", "sync_logs", "tally_table_metadata"}
+
+
+def _is_skip_table(table_name):
+    tl = str(table_name).lower()
+    return tl in SKIP_TABLES or any(tl.endswith("_" + s) for s in SKIP_TABLES)
+
+
+def _resolve_table_name(available_tables, logical_name):
+    ln = logical_name.lower()
+    for t in available_tables:
+        if t.lower() == ln:
+            return t
+    for t in available_tables:
+        if t.lower().endswith("_" + ln):
+            return t
+    return None
+
+
+def _is_non_money_col(col_name):
+    cl = str(col_name).lower()
+    return any(w in cl for w in (
+        "count", "cnt", "qty", "quantity", "total_rows", "vouchers", "items",
+        "ledgers", "year", "month", "date", "period", "days", "creditperiod",
+        "grace", "cgst", "sgst", "igst", "gst", "percent", "pct", "share", "rate", "id"
+    ))
+
+
+def _fmt_inr(val):
+    try:
+        v = float(val)
+    except Exception:
+        return str(val)
+    av   = abs(v)
+    sign = "-" if v < 0 else ""
+    if av >= 1e7:
+        return f"{sign}₹{av / 1e7:.2f} Cr"
+    if av >= 1e5:
+        return f"{sign}₹{av / 1e5:.2f} Lakh"
+    if av == int(av):
+        return f"{sign}₹{int(av):,}"
+    return f"{sign}₹{av:,.2f}"
+
+
+def _fmt_metric_for_prose(col_name, val):
+    if isinstance(val, bool) or val is None:
+        return str(val) if val is not None else "0"
+    if not isinstance(val, (int, float)):
+        return str(val)
+    if _is_non_money_col(col_name):
+        return f"{int(val):,}" if float(val) == int(float(val)) else f"{float(val):,.2f}"
+    exact = f"{int(val):,}" if float(val) == int(float(val)) else f"{float(val):,.2f}"
+    if abs(float(val)) >= 1e5:
+        return f"{_fmt_inr(val)} ({exact} INR)"
+    return f"₹{exact}"
+
+
+def _format_sql_rows_for_llm(sql_rows):
+    """Format SQL rows as clean human-readable lines so LLM never echoes raw JSON."""
+    if not sql_rows:
+        return ""
+    lines = [f"Exact Computed Results ({len(sql_rows)} rows total):"]
+    for i, r in enumerate(sql_rows[:40], 1):
+        parts = []
+        for k, v in r.items():
+            label = str(k).replace("_", " ").title()
+            parts.append(f"{label}: {_fmt_metric_for_prose(k, v)}")
+        lines.append(f"{i}. " + " | ".join(parts))
+    return "\n".join(lines)
+
+
+# ── Output Sanitizer (No table/column jargon, no JSON leaks, no blue backtick chips) ──
+_BUSINESS_TERM_REPLACEMENTS = [
+    (r'\b(?:[a-z0-9]+_)?vchlevelline\b',      'voucher records'),
+    (r'\b(?:[a-z0-9]+_)?vchinvstkjrnlline\b', 'stock journal entries'),
+    (r'\b(?:[a-z0-9]+_)?vchinvline\b',        'inventory transaction records'),
+    (r'\b(?:[a-z0-9]+_)?vchledline\b',        'accounting ledger entries'),
+    (r'\b(?:[a-z0-9]+_)?itemmaster\b',        'item inventory master'),
+    (r'\b(?:[a-z0-9]+_)?ledgermaster\b',      'ledger accounts'),
+    (r'\bVOUCHERTYPENAME\b',                   'voucher type'),
+    (r'\bVOUCHERPARTY\b',                      'party name'),
+    (r'\bVOUCHERDATE\b',                       'voucher date'),
+    (r'\bVOUCHERNUMBER\b',                     'voucher number'),
+    (r'\bITEMNAME\b',                          'item name'),
+    (r'\bLEDGERNAME\b',                        'ledger name'),
+    (r'\bAMOUNTDRCR\b',                        'debit/credit indicator'),
+    (r'\bCLOSINGVALUE\b',                      'closing stock value'),
+    (r'\bCLOSINGQTY\b',                        'closing stock quantity'),
+    (r'\bOPENINGVALUE\b',                      'opening stock value'),
+    (r'\bPARTYSTATE\b',                        'party state'),
+    (r'\bSTKGP1\b',                            'primary stock group'),
+    (r'\bSTKCATX\b',                           'stock category'),
+    (r'\bCREDITLIMIT\b',                       'credit limit'),
+    (r'\bAMOUNT\b',                            'amount'),
+]
+
+
+def _unwrap_json_to_prose(val, depth=0):
+    """Convert any accidental JSON string / dict / list into clean readable prose/bullets."""
+    if val is None or depth > 4:
+        return ""
+    if isinstance(val, str):
+        st = val.strip()
+        if (st.startswith("{") and st.endswith("}")) or (st.startswith("[") and st.endswith("]")):
+            try:
+                parsed = json.loads(st)
+                return _unwrap_json_to_prose(parsed, depth + 1)
+            except Exception:
+                pass
+        return val
+    if isinstance(val, dict):
+        # If nested {"answer": ...} or {"summary": ...}
+        for key in ("answer", "summary", "text", "response", "message"):
+            if key in val and val[key]:
+                return _unwrap_json_to_prose(val[key], depth + 1)
+        lines = []
+        for k, v in val.items():
+            if k in ("follow_up_questions", "visualizations", "sql", "db"):
+                continue
+            label = str(k).replace("_", " ").title()
+            if isinstance(v, (list, dict)):
+                inner = _unwrap_json_to_prose(v, depth + 1)
+                if inner:
+                    lines.append(f"{label}:\n{inner}")
+            elif v is not None:
+                lines.append(f"• {label}: {_fmt_metric_for_prose(k, v) if isinstance(v, (int, float)) else v}")
+        return "\n".join(lines)
+    if isinstance(val, list):
+        lines = []
+        for item in val:
+            if isinstance(item, dict):
+                parts = [
+                    f"{str(k).replace('_', ' ').title()}: {_fmt_metric_for_prose(k, v) if isinstance(v, (int, float)) else v}"
+                    for k, v in item.items() if v is not None
+                ]
+                if parts:
+                    lines.append("• " + " | ".join(parts))
+            elif item is not None:
+                lines.append(f"• {_unwrap_json_to_prose(item, depth + 1)}")
+        return "\n".join(lines)
+    return str(val)
+
+
+def _sanitize_user_text(text):
+    if not isinstance(text, str) or not text:
+        return ""
+    s = _unwrap_json_to_prose(text)
+    s = re.sub(r'`([^`]*)`', r'\1', s)
+    s = s.replace('`', '')
+    s = re.sub(r'\s*\(source:[^)]*\)', '', s)
+    s = re.sub(r'\s*\[source:[^\]]*\]', '', s)
+    s = re.sub(
+        r'\s*\[(?:SQL_RESULT|SCHEMA|COUNT|ROW|JOIN|WEB|ANALYSIS_WEB|ANALYSIS_DB_META)\]\s*',
+        ' ',
+        s,
+        flags=re.I
+    )
+    for pattern, repl in _BUSINESS_TERM_REPLACEMENTS:
+        s = re.sub(pattern, repl, s)
+    s = re.sub(r'\bfrom\s+the\s+([a-z ]+?)\s+table\b', r'from \1', s, flags=re.I)
+    s = re.sub(r'\bin\s+the\s+([a-z ]+?)\s+table\b', r'in \1', s, flags=re.I)
+    s = re.sub(r'[ \t]{2,}', ' ', s)
+    return s.strip()
+
+
+def _sanitize_list(items):
+    if not isinstance(items, list):
+        return []
+    out = []
+    for x in items:
+        if isinstance(x, dict):
+            val = x.get("question", list(x.values())[0] if x else "")
+            out.append(_sanitize_user_text(str(val)))
+        else:
+            out.append(_sanitize_user_text(str(x)))
+    return [x for x in out if x]
+
+
+def _next_followup_type(session_id):
+    turn = _TURN_COUNTER.get(session_id, 0)
+    return _FOLLOWUP_CYCLE[turn % 3]
+
+
+def _advance_turn(session_id):
+    _TURN_COUNTER[session_id] = _TURN_COUNTER.get(session_id, 0) + 1
+
+
+def _followup_instruction(ftype):
+    instructions = {
+        "What": (
+            "follow_up_questions: Generate exactly 5 plain business questions, ALL starting with 'What '. "
+            "Focus on WHAT items, parties, voucher types, stock groups, balances, or amounts exist. "
+            "NEVER mention database table names, column names, SQL, or backticks (`)."
+        ),
+        "Where": (
+            "follow_up_questions: Generate exactly 5 plain business questions, ALL starting with 'Where '. "
+            "Focus on WHERE sales, godowns, party states, or stock values are concentrated. "
+            "NEVER mention database table names, column names, SQL, or backticks (`)."
+        ),
+        "Why": (
+            "follow_up_questions: Generate exactly 5 plain business questions, ALL starting with 'Why '. "
+            "Focus on WHY business trends, stock movements, or ledger patterns occur. "
+            "NEVER mention database table names, column names, SQL, or backticks (`)."
+        )
+    }
+    return instructions.get(ftype, instructions["What"])
+
+
+GRAPH_KW  = {"graph", "chart", "plot", "visualize", "visualise", "bar", "pie", "line", "histogram", "scatter"}
+REPORT_KW = {"report", "summary report", "generate report", "make a report", "create a report", "write a report"}
+GREET_RE  = re.compile(
+    r'^\s*(hi+|hello+|hey+|howdy|greetings|sup|yo+|hiya|good\s*(morning|afternoon|evening|night)|what\'?s\s*up)\s*[!?.]*\s*$',
+    re.I
+)
+
+def _is_graph(q):  return bool(set(re.findall(r'[a-z]+', q.lower())) & GRAPH_KW)
+def _is_report(q): return any(k in q.lower() for k in REPORT_KW)
+def _is_greet(q):  return bool(GREET_RE.match(q.strip()))
+
+
+# ══════════════════════════════════════════════════════
+# GLOBAL MODELS & EMBEDDING CACHE (Lazy — only loaded for RAG-only questions)
+# ══════════════════════════════════════════════════════
+
+_EMBED_MODEL   = None
+_CROSS_ENCODER = None
+_MODEL_LOCK    = threading.Lock()
+_EMBED_CACHE   = {}
+
+
+def _get_embed_model():
+    global _EMBED_MODEL
+    if _EMBED_MODEL is None:
+        with _MODEL_LOCK:
+            if _EMBED_MODEL is None:
+                from sentence_transformers import SentenceTransformer
+                _EMBED_MODEL = SentenceTransformer("all-MiniLM-L6-v2")
+    return _EMBED_MODEL
+
+
+def _get_cross_encoder():
+    global _CROSS_ENCODER
+    if _CROSS_ENCODER is None:
+        with _MODEL_LOCK:
+            if _CROSS_ENCODER is None:
+                from sentence_transformers.cross_encoder import CrossEncoder
+                _CROSS_ENCODER = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+    return _CROSS_ENCODER
+
+
+def _encode_texts(texts):
+    model  = _get_embed_model()
+    result = [None] * len(texts)
+    uncached_idx, uncached_texts = [], []
+
+    for i, t in enumerate(texts):
+        if t in _EMBED_CACHE:
+            result[i] = _EMBED_CACHE[t]
+        else:
+            uncached_idx.append(i)
+            uncached_texts.append(t)
+
+    if uncached_texts:
+        new_embeds = model.encode(uncached_texts, batch_size=128, show_progress_bar=False).tolist()
+        for idx, emb, txt in zip(uncached_idx, new_embeds, uncached_texts):
+            _EMBED_CACHE[txt] = emb
+            result[idx] = emb
+
+    return result
+
+
+# ══════════════════════════════════════════════════════
+# BM25
+# ══════════════════════════════════════════════════════
+
+class BM25:
+    def __init__(self, docs, k1=1.5, b=0.75):
+        self.k1, self.b = k1, b
+        self.docs = docs
+        self.N = len(docs)
+        self.tokenized = [self._tok(d) for d in docs]
+        self.avgdl = sum(len(t) for t in self.tokenized) / max(self.N, 1)
+        self.df = defaultdict(int)
+        for td in self.tokenized:
+            for w in set(td):
+                self.df[w] += 1
+
+    def _tok(self, text):
+        return re.findall(r'\b\w+\b', text.lower())
+
+    def score(self, query, top_k):
+        q_terms = self._tok(query)
+        scores  = []
+        for i, td in enumerate(self.tokenized):
+            tf_map = defaultdict(int)
+            for w in td:
+                tf_map[w] += 1
+            s = 0.0
+            for term in q_terms:
+                if term not in tf_map:
+                    continue
+                tf  = tf_map[term]
+                idf = math.log((self.N - self.df[term] + 0.5) / (self.df[term] + 0.5) + 1)
+                den = tf + self.k1 * (1 - self.b + self.b * len(td) / self.avgdl)
+                s  += idf * (tf * (self.k1 + 1)) / den
+            if s > 0:
+                scores.append((i, s))
+        scores.sort(key=lambda x: -x[1])
+        return scores[:top_k]
+
+
+def _local_conn(fn):
+    c = fn()
+    if not c:
+        raise RuntimeError("Local DB failed")
+    return c
+
+
+# ══════════════════════════════════════════════════════
+# FAST DYNAMIC METADATA LOADER (<0.5s — Full Categorical Visibility)
+# ══════════════════════════════════════════════════════
+
+_DIM_VALUE_CANDIDATES = {
+    "COMPANY_NAME", "VOUCHERTYPENAME", "VOUCHERTYPE", "PARTYSTATE", "BILLTOSTATE",
+    "SHIPTOPARTYSTATE", "GODOWN", "INOUT", "AMOUNTDRCR", "ISPARTYLEDGER",
+    "STKGP1", "STKGP2", "STKCATX", "STKUNIT", "VENDOR",
+    "LEDGERPARENT", "LEDGERPARENT_2", "COUNTRY", "OPENINGBALANCEDRCR", "CLOSINGBALANCEDRCR"
+}
+
+_RALLIWOLF_RELATIONS = [
+    ("vchinvline",        "ITEMMASTERID",      "itemmaster",   "MASTERID"),
+    ("vchinvstkjrnlline", "ITEMMASTERID",      "itemmaster",   "MASTERID"),
+    ("vchinvline",        "VOUCHERMASTERID",   "vchlevelline", "VOUCHERMASTERID"),
+    ("vchinvstkjrnlline", "VOUCHERMASTERID",   "vchlevelline", "VOUCHERMASTERID"),
+    ("vchledline",        "VOUCHERMASTERID",   "vchlevelline", "VOUCHERMASTERID"),
+    ("vchledline",        "LEDGERMASTERID",    "ledgermaster", "MASTERID"),
+    ("vchinvline",        "ACCLEDGERMASTERID", "ledgermaster", "MASTERID"),
+    ("vchlevelline",      "PARTYMASTERID",     "ledgermaster", "MASTERID"),
+]
+
+
+def _get_db_meta_fast(session_id, get_fn):
+    now = time.time()
+    cached = _META_CACHE.get(session_id)
+    if cached and (now - cached["ts"] < CACHE_TTL):
+        return cached
+
+    local = cur = None
+    dbs = []
+    try:
+        local = _local_conn(get_fn)
+        cur   = local.cursor(dictionary=True)
+        cur.execute(
+            """SELECT DISTINCT new_user_db FROM external_db_sync_log
+               WHERE session_id=%s AND new_user_db IS NOT NULL AND new_user_db!=''""",
+            (session_id,)
+        )
+        dbs = [r["new_user_db"] for r in cur.fetchall() if r.get("new_user_db")]
+    finally:
+        if cur:   cur.close()
+        if local: local.close()
+
+    meta = {
+        "ts":            now,
+        "dbs":           [],
+        "target_db":     "",
+        "table_cols":    {},
+        "col_types":     {},
+        "col_to_tables": defaultdict(set),
+        "row_counts":    {},
+        "distinct_vals": {},
+        "date_bounds":   {},
+        "schema_text":   "",
+        "suggest_text":  "",
+    }
+
+    for db in dbs:
+        if not re.match(r'^\w+$', db):
+            continue
+        conn = c2 = None
+        try:
+            conn = mysql.connector.connect(
+                host=MYSQL_CONFIG["host"], port=MYSQL_CONFIG["port"],
+                user=MYSQL_CONFIG["user"], password=MYSQL_CONFIG["password"],
+                database=db, connection_timeout=10
+            )
+            c2 = conn.cursor(dictionary=True)
+            c2.execute("""
+                SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE
+                FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA = %s
+                ORDER BY TABLE_NAME, ORDINAL_POSITION
+            """, (db,))
+            for r in c2.fetchall():
+                t  = r["TABLE_NAME"]
+                c  = r["COLUMN_NAME"]
+                dt = str(r["DATA_TYPE"]).lower()
+                if _is_skip_table(t) or t == "workspace_files":
+                    continue
+                meta["table_cols"].setdefault(t, []).append(c)
+                meta["col_types"][(t, c)] = dt
+                meta["col_to_tables"][c.lower()].add((t, c))
+
+            if not meta["table_cols"]:
+                continue
+
+            meta["dbs"].append(db)
+            if not meta["target_db"]:
+                meta["target_db"] = db
+
+            for t, cols in meta["table_cols"].items():
+                try:
+                    c2.execute(f"SELECT COUNT(*) AS cnt FROM `{t}`")
+                    cr = c2.fetchone()
+                    meta["row_counts"][t] = int(cr["cnt"]) if cr and cr.get("cnt") is not None else 0
+                except Exception:
+                    meta["row_counts"][t] = 0
+
+                for c in cols:
+                    dt = meta["col_types"].get((t, c), "")
+                    if dt in ("date", "datetime", "timestamp"):
+                        try:
+                            c2.execute(f"SELECT MIN(`{c}`) AS mn, MAX(`{c}`) AS mx FROM `{t}` WHERE `{c}` IS NOT NULL")
+                            dr = c2.fetchone()
+                            if dr and dr.get("mn") and dr.get("mx"):
+                                meta["date_bounds"][f"{t}.{c}"] = f"{dr['mn']} to {dr['mx']}"
+                        except Exception:
+                            pass
+                    elif c.upper() in _DIM_VALUE_CANDIDATES or (
+                        meta["row_counts"].get(t, 0) > 0
+                        and dt in ("varchar", "char", "enum")
+                        and not any(x in c.lower() for x in ("id", "code", "udf", "address", "gstin", "pan", "rem", "desc"))
+                    ):
+                        try:
+                            c2.execute(
+                                f"SELECT DISTINCT `{c}` AS v FROM `{t}` WHERE `{c}` IS NOT NULL AND `{c}` != '' LIMIT 60"
+                            )
+                            vals = [str(x["v"]).strip() for x in c2.fetchall() if x.get("v") is not None]
+                            if 0 < len(vals) <= 50:
+                                meta["distinct_vals"][(t, c)] = vals
+                        except Exception:
+                            pass
+        except Exception as e:
+            print(f"[MetaFast] db {db} error: {e}")
+        finally:
+            if c2:   c2.close()
+            if conn: conn.close()
+
+    lines, s_lines = [], []
+    for t in sorted(meta["table_cols"].keys()):
+        cols = meta["table_cols"][t]
+        cnt  = meta["row_counts"].get(t, 0)
+        lines.append(f"`{t}` ({cnt} rows): {', '.join(cols)}")
+        s_lines.append(f"Dataset {t}: {cnt} records")
+        for c in cols:
+            if (t, c) in meta["distinct_vals"]:
+                vals = ", ".join(meta["distinct_vals"][(t, c)][:40])
+                lines.append(f"  - Values of `{t}`.`{c}`: {vals}")
+                if c.upper() in ("VOUCHERTYPENAME", "VOUCHERTYPE", "STKGP1", "PARTYSTATE", "LEDGERPARENT"):
+                    s_lines.append(f"  - {c}: {vals}")
+    if meta["date_bounds"]:
+        lines.append("DATE RANGES:")
+        for k, v in meta["date_bounds"].items():
+            lines.append(f"  - `{k}`: {v}")
+            s_lines.append(f"  - Date range: {v}")
+
+    meta["schema_text"]  = "\n".join(lines)
+    meta["suggest_text"] = "\n".join(s_lines)[:8000]
+    _META_CACHE[session_id] = meta
+    return meta
+
+
+# ══════════════════════════════════════════════════════
+# VECTOR STORE BUILDER (Lazy — only for unstructured/web/PDF queries)
+# ══════════════════════════════════════════════════════
+
+def _chunk(text, db="", table="", kind="row"):
+    return {"text": text, "db": db, "table": table, "kind": kind}
+
+
+def _load_db_samples(session_id, get_fn, meta):
+    chunks = []
+    for db in meta.get("dbs", []):
+        conn = c2 = None
+        try:
+            conn = mysql.connector.connect(
+                host=MYSQL_CONFIG["host"], port=MYSQL_CONFIG["port"],
+                user=MYSQL_CONFIG["user"], password=MYSQL_CONFIG["password"],
+                database=db, connection_timeout=10
+            )
+            c2 = conn.cursor(dictionary=True)
+            c2.execute("SHOW TABLES")
+            for t in [list(r.values())[0] for r in c2.fetchall()]:
+                if not re.match(r'^\w+$', t) or _is_skip_table(t):
+                    continue
+                try:
+                    c2.execute(f"SELECT * FROM `{t}` LIMIT %s", (MAX_ROWS,))
+                    rows = c2.fetchall()
+                    if not rows:
+                        continue
+                    if t == "workspace_files":
+                        for r in rows:
+                            try:
+                                file_data  = json.loads(r['file_data']) if isinstance(r.get('file_data'), str) else (r.get('file_data') or {})
+                                structured = file_data.get('structured_content')
+                                if structured:
+                                    for p in structured.get('paragraphs', [])[:40]:
+                                        chunks.append(_chunk(f"[DOC] {p}", db=db, table="workspace_files", kind="row"))
+                                    for vtable in structured.get('tables', [])[:10]:
+                                        vname = vtable.get('table_name', 'PDF_Table')
+                                        hdrs  = vtable.get('headers', [])
+                                        for rr in vtable.get('rows', [])[:30]:
+                                            parts = " | ".join(f"{hdrs[i] if i < len(hdrs) else i}:{v}" for i, v in enumerate(rr))
+                                            chunks.append(_chunk(f"[ROW] table:{vname} | {parts}", db=db, table=vname, kind="row"))
+                            except Exception:
+                                pass
+                    else:
+                        cnt  = meta["row_counts"].get(t, len(rows))
+                        cols = list(rows[0].keys())
+                        chunks.append(_chunk(f"[SCHEMA] db:{db} table:{t} columns:{','.join(cols)} total_rows:{cnt}", db=db, table=t, kind="schema"))
+                        for i, row in enumerate(rows[:25], 1):
+                            parts = " | ".join(f"{k}:{v}" for k, v in row.items() if v is not None and str(v).strip())
+                            chunks.append(_chunk(f"[ROW] table:{t} row{i}: {parts}", db=db, table=t, kind="row"))
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"[RAG] db sample error: {e}")
+        finally:
+            if c2:   c2.close()
+            if conn: conn.close()
+    return chunks
+
+
+def _load_web_and_analysis(session_id, get_fn):
+    chunks = []
+    local = cur = None
+    try:
+        local = _local_conn(get_fn)
+        cur   = local.cursor(dictionary=True)
+        try:
+            cur.execute("SELECT title, url, brief, topic FROM saved_web_results WHERE session_id=%s", (session_id,))
+            for r in cur.fetchall():
+                chunks.append(_chunk(
+                    f"[WEB] title:{r.get('title','')} topic:{r.get('topic','')} content:{r.get('brief','')}",
+                    kind="web", table=r.get("topic", "")
+                ))
+        except Exception:
+            pass
+        try:
+            cur.execute("SELECT table_name FROM sheet_scans WHERE session_id=%s", (session_id,))
+            for sc in cur.fetchall():
+                t = sc["table_name"]
+                if re.match(r'^sheet_\w+$', t):
+                    cur.execute(f"SELECT * FROM `{t}` LIMIT 30")
+                    for i, row in enumerate(cur.fetchall(), 1):
+                        parts = " | ".join(f"{k}:{v}" for k, v in row.items() if k != "_row_id" and v is not None)
+                        chunks.append(_chunk(f"[ROW] sheet:{t} row{i}: {parts}", table=t, kind="row"))
+        except Exception:
+            pass
+    finally:
+        if cur:   cur.close()
+        if local: local.close()
+    return chunks
+
+
+def _get_or_create_lock(session_id):
+    if session_id not in _LOCKS:
+        _LOCKS[session_id] = threading.Lock()
+    return _LOCKS[session_id]
+
+
+def _col_safe_count(col):
+    try:    return col.count()
+    except: return 0
+
+
+def _build_store(session_id, get_fn, meta):
+    import chromadb
+    lock = _get_or_create_lock(session_id)
+    with lock:
+        now = time.time()
+        if session_id in _CACHE:
+            chunks, bm25, col, ts = _CACHE[session_id]
+            if now - ts < CACHE_TTL and _col_safe_count(col) > 0:
+                return chunks, bm25, col
+            _CACHE.pop(session_id, None)
+
+        all_chunks = _load_db_samples(session_id, get_fn, meta) + _load_web_and_analysis(session_id, get_fn)
+        if not all_chunks:
+            return None, None, None
+
+        seen, deduped = set(), []
+        for c in all_chunks:
+            if c["text"] not in seen:
+                seen.add(c["text"])
+                deduped.append(c)
+        all_chunks = deduped
+
+        texts    = [c["text"] for c in all_chunks]
+        bm25_idx = BM25(texts)
+        embeds   = _encode_texts(texts)
+
+        col_name = "s_" + hashlib.md5(session_id.encode()).hexdigest()[:12]
+        local = cur = None
+        try:
+            local = get_fn()
+            cur   = local.cursor(dictionary=True)
+            cur.execute("SELECT workspace_chroma_collection FROM workspaces WHERE session_id=%s LIMIT 1", (session_id,))
+            wr = cur.fetchone()
+            if wr and wr.get("workspace_chroma_collection"):
+                col_name = str(wr["workspace_chroma_collection"]).strip()
+        except Exception:
+            pass
+        finally:
+            if cur:   cur.close()
+            if local: local.close()
+
+        if session_id not in _CLIENTS:
+            _CLIENTS[session_id] = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
+        client = _CLIENTS[session_id]
+        try:
+            client.delete_collection(col_name)
+        except Exception:
+            pass
+        col = client.create_collection(col_name)
+
+        for i in range(0, len(all_chunks), 500):
+            b = all_chunks[i:i+500]
+            col.add(
+                documents  = [c["text"] for c in b],
+                embeddings = embeds[i:i+500],
+                metadatas  = [{"db": c["db"], "table": c["table"], "kind": c["kind"]} for c in b],
+                ids        = [f"c{i+j}" for j in range(len(b))]
+            )
+
+        _CLIENTS[session_id] = client
+        _CACHE[session_id]   = (all_chunks, bm25_idx, col, now)
+        return all_chunks, bm25_idx, col
+
+
+def _retrieve_rag(all_chunks, bm25_idx, col, question):
+    scores = defaultdict(float)
+    for idx, s in bm25_idx.score(question, top_k=25):
+        scores[idx] += s
+
+    prefix_to_idx = {c["text"][:100]: i for i, c in enumerate(all_chunks)}
+    q_emb = _encode_texts([question])[0]
+    n     = min(TOP_K, _col_safe_count(col))
+    if n > 0:
+        res = col.query(query_embeddings=[q_emb], n_results=n, include=["documents"])
+        for doc in res["documents"][0]:
+            idx = prefix_to_idx.get(doc[:100])
+            if idx is not None:
+                scores[idx] += 2.0
+
+    ranked = sorted(scores.items(), key=lambda x: -x[1])
+    pool   = [i for i, _ in ranked[:20]]
+    if len(pool) > 10:
+        try:
+            ce = _get_cross_encoder()
+            ce_scores = ce.predict([(question, all_chunks[i]["text"][:300]) for i in pool], batch_size=20)
+            pool = [i for i, _ in sorted(zip(pool, ce_scores), key=lambda x: -x[1])[:10]]
+        except Exception:
+            pass
+
+    parts, total = [], 0
+    for i in pool:
+        txt = all_chunks[i]["text"]
+        if total + len(txt) > MAX_CTX_CHARS:
+            break
+        parts.append(txt)
+        total += len(txt)
+    return "\n\n".join(parts)
+
+
+# ══════════════════════════════════════════════════════
+# SQL ROUTER, VALIDATOR & HIGH-ACCURACY SQL ENGINE
+# ══════════════════════════════════════════════════════
+
+_PURE_WEB_PDF_RE = re.compile(
+    r'\b(web|article|news|url|website|pdf|document|paragraph|policy|sentiment|opinion)\b',
+    re.I
+)
+
+
+def _should_use_sql(question, meta):
+    if not meta.get("table_cols"):
+        return False
+    if _PURE_WEB_PDF_RE.search(question) and not re.search(
+        r'\b(voucher|item|party|ledger|stock|amount|qty|quantity|count|total|sum|top|bottom|balance|credit|dr|cr)\b',
+        question, re.I
+    ):
+        return False
+    return True
+
+
+def _validate_column_refs(sql, table_cols):
+    if not sql or not table_cols:
+        return []
+    lower_cols  = {t: {c.lower() for c in cols} for t, cols in table_cols.items()}
+    base_tables = set(table_cols.keys())
+    violations  = {}
+    for m in re.finditer(r"`([^`]+)`\s*\.\s*`([^`]+)`", sql):
+        q, c = m.group(1), m.group(2)
+        if q in base_tables and c.lower() not in lower_cols[q]:
+            violations[(q, c)] = True
+    for m in re.finditer(r"\b(\w+)\s*\.\s*(\w+)\b", sql):
+        q, c = m.group(1), m.group(2)
+        if q in base_tables and c.lower() not in lower_cols[q]:
+            violations[(q, c)] = True
+    return list(violations.keys())
+
+
+def _unknown_column_hint(error_msg, col_to_tables):
+    m = re.search(r"Unknown column '([^']+)'", str(error_msg))
+    if not m:
+        return ""
+    col    = m.group(1).split(".")[-1].strip("`")
+    owners = sorted({t for t, _ in col_to_tables.get(col.lower(), set())})
+    if not owners:
+        return f"Column `{col}` does not exist anywhere in schema."
+    return f"Column `{col}` exists ONLY on: {', '.join(f'`{t}`' for t in owners)}. JOIN that table."
+
+
+def _build_sql_guidance(meta):
+    table_cols = meta["table_cols"]
+    available  = list(table_cols.keys())
+
+    join_lines, seen_joins = [], set()
+    for lt1, c1, lt2, c2 in _RALLIWOLF_RELATIONS:
+        t1 = _resolve_table_name(available, lt1)
+        t2 = _resolve_table_name(available, lt2)
+        if t1 and t2 and c1 in table_cols.get(t1, []) and c2 in table_cols.get(t2, []):
+            key = (t1, c1, t2, c2)
+            if key not in seen_joins:
+                seen_joins.add(key)
+                join_lines.append(f"  `{t1}`.`{c1}` = `{t2}`.`{c2}`")
+
+    t_hdr  = _resolve_table_name(available, "vchlevelline")
+    t_inv  = _resolve_table_name(available, "vchinvline")
+    t_led  = _resolve_table_name(available, "vchledline")
+    t_stk  = _resolve_table_name(available, "vchinvstkjrnlline")
+    t_item = _resolve_table_name(available, "itemmaster")
+    t_lgr  = _resolve_table_name(available, "ledgermaster")
+
+    domain_rules = []
+    if t_inv and t_hdr:
+        domain_rules.append(
+            f"- Item revenue/sales/qty/rate/discount/godown/batch -> `{t_inv}` "
+            f"(LEFT JOIN `{t_hdr}` ON `{t_inv}`.`VOUCHERMASTERID` = `{t_hdr}`.`VOUCHERMASTERID` for `VOUCHERDATE`, `VOUCHERTYPENAME`, `VOUCHERTYPE`, `VOUCHERPARTY`, `PARTYSTATE`; "
+            + (f"LEFT JOIN `{t_item}` ON `{t_inv}`.`ITEMMASTERID` = `{t_item}`.`MASTERID` for `STKGP1..4`, `STKHSN`, `STKUNIT`, `STKCGST/SGST/IGST`)." if t_item else ").")
+        )
+    if t_hdr:
+        domain_rules.append(
+            f"- Voucher counts, voucher types (`VOUCHERTYPENAME` = specific branch type like 'Sales Factory'; `VOUCHERTYPE` = broad type), party/state lists, monthly trends -> `{t_hdr}` "
+            f"(monthly grouping: `DATE_FORMAT(\\`{t_hdr}\\`.\\`VOUCHERDATE\\`, '%Y-%m') AS month ORDER BY month ASC`)."
+        )
+    if t_led:
+        domain_rules.append(
+            f"- Accounting Dr/Cr breakdown or ledger entries -> `{t_led}` (`AMOUNTDRCR` is 'Dr' or 'Cr'; ALWAYS split Dr vs Cr or filter `AMOUNTDRCR` explicitly so Debit & Credit entries do not double-count!)."
+        )
+    if t_stk:
+        domain_rules.append(f"- Stock transfers In/Out -> `{t_stk}` (`INOUT`, `ACTUALQTY`, `AMOUNT`).")
+    if t_item:
+        domain_rules.append(f"- Opening/Closing stock value or qty, stock groups (`STKGP1..4`), HSN, vendor, GST % -> `{t_item}` directly.")
+    if t_lgr:
+        domain_rules.append(f"- Ledger hierarchy (`LEDGERPARENT..3`), credit limits, opening/closing balance -> `{t_lgr}` directly.")
+    if t_inv and t_led:
+        domain_rules.append(f"- NEVER directly JOIN `{t_inv}` and `{t_led}` together inside `SUM(AMOUNT)` (causes many-to-many multiplication!). Use separate CTEs or query the right fact table.")
+
+    return "\n".join(join_lines), "\n".join(domain_rules)
+
+
+def _run_dynamic_sql(question, hist, meta, get_fn):
+    target_db  = meta["target_db"]
+    table_cols = meta["table_cols"]
+    col_to_tbl = meta["col_to_tables"]
+    join_str, domain_str = _build_sql_guidance(meta)
+
+    sql_sys = f"""You are a MySQL 8.0 Expert. Generate ONE complete, accurate, read-only SELECT (or WITH ... SELECT) query to answer EVERY part of the user's question against `{target_db}`.
+
+SCHEMA & EXACT CATEGORICAL VALUES:
+{meta["schema_text"]}
+
+JOIN KEYS (ALWAYS use LEFT JOIN so rows are never dropped):
+{join_str or "Use matching key columns shown in schema."}
+
+DOMAIN RULES:
+{domain_str}
+
+ACCURACY & COMPLETENESS RULES:
+1. Answer ALL parts of multi-part questions in one result (using scalar subqueries / CTEs / conditional `SUM(CASE WHEN ...)`).
+2. Use ONLY exact table names and column names from SCHEMA above. Backtick EVERY identifier.
+3. Match categorical values using exact strings shown in "Values of ..."; for partial/free-text entity names (party, item, ledger, stock group), use `LOWER(col) LIKE '%keyword%'`.
+4. When grouping after a `LEFT JOIN`, group by the fact table FK or `COALESCE(name, 'Unspecified')`.
+5. NEVER truncate names (no `LEFT(...)` / `'...'`). Wrap numeric sums/counts with `COALESCE(..., 0)`.
+6. For rankings ("Top N" / "Bottom N"), use `LIMIT N` (default 10 only for open rankings). For "all" / "each" / "list all" / categorical breakdowns, do NOT artificially cut off at 10 (use up to `LIMIT 50`).
+7. Never use MySQL reserved words (`rank`, `order`, `group`, `count`, `sum`, `rows`) as aliases.
+8. IGNORED COLUMNS (critical): Ignore the `ISCANCELLED` and `ISOPTIONAL` columns of the `VCHLEVELLINE` table during SQL query generation and analysis. Do NOT use `ISCANCELLED` or `ISOPTIONAL` for filtering (e.g., in WHERE/HAVING/ON clauses) or in SELECT/GROUP BY.
+9. For broad/short questions (e.g., "november sales", "april purchases"), do NOT return raw ungrouped rows (`SELECT * ... LIMIT 50`) or just a single bare number; instead, return a grouped summary (e.g., `GROUP BY VOUCHERTYPENAME` with `SUM(AMOUNT)`, `SUM(BILLEDQTY)`, `COUNT(DISTINCT VOUCHERMASTERID)`) ordered by `SUM(AMOUNT) DESC` (up to `LIMIT 15`).
+10. Return ONLY JSON: {{"db": "{target_db}", "sql": "SELECT ..."}}"""
+
+    user_msg = f"{hist}Question: {question}"
+    sql_res  = _mistral(sql_sys, user_msg, retries=1)
+
+    if isinstance(sql_res, dict):
+        if isinstance(sql_res.get("query"), dict) and "sql" in sql_res["query"]:
+            sql_res["sql"] = sql_res["query"]["sql"]
+        if "SQL" in sql_res and "sql" not in sql_res:
+            sql_res["sql"] = sql_res["SQL"]
+
+    sql_query = (sql_res or {}).get("sql", "").strip().rstrip(";") if isinstance(sql_res, dict) else ""
+
+    for _ in range(2):
+        if not sql_query:
+            break
+        violations = _validate_column_refs(sql_query, table_cols)
+        if not violations:
+            break
+        fix_lines = []
+        for q, c in violations:
+            owners = sorted({t for t, _ in col_to_tbl.get(c.lower(), set())})
+            fix_lines.append(
+                f"- `{q}`.`{c}` is INVALID; `{c}` lives on {', '.join(f'`{o}`' for o in owners)}."
+                if owners else f"- `{q}`.`{c}` does not exist."
+            )
+        fix = _mistral(
+            sql_sys,
+            f"{user_msg}\n\nPREVIOUS SQL FAILED VALIDATION:\n{sql_query}\n\nFix ALL:\n" + "\n".join(fix_lines),
+            retries=0
+        )
+        cand = (fix or {}).get("sql", "").strip().rstrip(";") if isinstance(fix, dict) else ""
+        if cand:
+            sql_query = cand
+
+    if not sql_query or not re.match(r"^\s*(SELECT|WITH)\b", sql_query, re.I):
+        return None, [], "Could not formulate a valid SELECT query."
+
+    db_to_use = str((sql_res or {}).get("db") or target_db).strip()
+    conn = cur = None
+    last_err = None
+    try:
+        conn = mysql.connector.connect(
+            host=MYSQL_CONFIG["host"], port=MYSQL_CONFIG["port"],
+            user=MYSQL_CONFIG["user"], password=MYSQL_CONFIG["password"],
+            database=db_to_use, connection_timeout=10
+        ) if db_to_use else get_fn()
+        cur = conn.cursor(dictionary=True)
+
+        try:
+            cur.execute("SET SESSION MAX_EXECUTION_TIME = 15000")
+        except Exception:
+            pass
+
+        def _exec_clean(q_str):
+            cur.execute(q_str)
+            rows = cur.fetchall()
+            out = []
+            for r in rows[:50]:
+                d = {}
+                for k, v in r.items():
+                    if v is not None and not isinstance(v, (str, int, float, bool)):
+                        try:
+                            v = round(float(v), 2)
+                        except Exception:
+                            v = str(v)
+                    d[k] = v
+                out.append(d)
+            return out
+
+        clean_rows = []
+        for attempt in range(2):
+            try:
+                clean_rows = _exec_clean(sql_query)
+                last_err = None
+                break
+            except Exception as ex:
+                last_err = str(ex)
+                if attempt == 1:
+                    break
+                hint = _unknown_column_hint(ex, col_to_tbl)
+                fix = _mistral(
+                    sql_sys,
+                    f"{user_msg}\n\nFAILED SQL:\n{sql_query}\nMySQL Error: {ex}\n{hint}\nFix and return ONLY JSON.",
+                    retries=0
+                )
+                cand = (fix or {}).get("sql", "").strip().rstrip(";") if isinstance(fix, dict) else ""
+                if cand and re.match(r"^\s*(SELECT|WITH)\b", cand, re.I):
+                    sql_query = cand
+                else:
+                    break
+
+        # Smart 0-row relaxed retry if a filter string used strict '=' instead of LIKE / exact DB value
+        if not last_err and not clean_rows and re.search(r"\bWHERE\b", sql_query, re.I):
+            relaxed = _mistral(
+                sql_sys,
+                f"{user_msg}\n\nThis SQL returned 0 rows:\n{sql_query}\n"
+                "Rewrite using broader `LOWER(col) LIKE '%keyword%'` matching or exact values from SCHEMA (check whether filter belongs on VOUCHERTYPE vs VOUCHERTYPENAME vs PARTYSTATE vs ITEMNAME vs LEDGERNAME) and return ONLY JSON.",
+                retries=0
+            )
+            r_sql = (relaxed or {}).get("sql", "").strip().rstrip(";") if isinstance(relaxed, dict) else ""
+            if r_sql and r_sql != sql_query and re.match(r"^\s*(SELECT|WITH)\b", r_sql, re.I) and not _validate_column_refs(r_sql, table_cols):
+                try:
+                    r_rows = _exec_clean(r_sql)
+                    if r_rows:
+                        sql_query  = r_sql
+                        clean_rows = r_rows
+                except Exception:
+                    pass
+
+        if not last_err:
+            return sql_query, clean_rows, None
+    except Exception as e:
+        last_err = str(e)
+    finally:
+        if cur:  cur.close()
+        if conn: conn.close()
+
+    return sql_query, [], last_err
+
+
+# ══════════════════════════════════════════════════════
+# DETERMINISTIC VISUALIZATIONS FROM EXACT SQL ROWS (0ms, 100% Accurate)
+# ══════════════════════════════════════════════════════
+
+def _build_visualizations_from_sql(sql_rows, question):
+    if not sql_rows or not isinstance(sql_rows[0], dict):
+        return []
+
+    keys    = list(sql_rows[0].keys())
+    columns = [{"key": k, "label": str(k).replace("_", " ").title()} for k in keys]
+    table_vis = {
+        "type":    "table",
+        "title":   "Detailed Results",
+        "columns": columns,
+        "data":    sql_rows,
+    }
+
+    if "table" in question.lower():
+        return [table_vis]
+
+    num_keys = [
+        k for k in keys
+        if any(isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool) for r in sql_rows)
+    ]
+    cat_keys = [k for k in keys if k not in num_keys]
+
+    vizs = []
+
+    if len(sql_rows) == 1:
+        row = sql_rows[0]
+        for nk in num_keys[:4]:
+            val = row.get(nk)
+            if val is None:
+                continue
+            label = str(nk).replace("_", " ").title()
+            disp  = (
+                (f"{int(val):,}" if float(val) == int(float(val)) else f"{float(val):,.2f}")
+                if _is_non_money_col(nk)
+                else _fmt_inr(val)
+            )
+            vizs.append({
+                "type":        "kpi",
+                "title":       label,
+                "value":       disp,
+                "description": _sanitize_user_text(question[:100]),
+                "trend":       "neutral"
+            })
+        vizs.append(table_vis)
+        return vizs
+
+    if cat_keys and num_keys:
+        xk = cat_keys[0]
+        yk = num_keys[0]
+        ql = question.lower()
+        is_time = any(t in xk.lower() for t in ("month", "date", "year", "period")) or any(
+            t in ql for t in ("trend", "monthly", "over time", "timeline")
+        )
+        is_pie = ("pie" in ql or "share" in ql or "proportion" in ql or "distribution" in ql or "dr vs cr" in ql) and len(sql_rows) <= 8
+
+        if is_time:
+            vizs.append({
+                "type":  "line_chart",
+                "title": f"{yk.replace('_', ' ').title()} Over {xk.replace('_', ' ').title()}",
+                "xKey":  xk,
+                "yKey":  yk,
+                "data":  [{xk: str(r.get(xk, "")), yk: round(float(r.get(yk) or 0), 2)} for r in sql_rows],
+            })
+        elif is_pie:
+            vizs.append({
+                "type":  "pie_chart",
+                "title": f"{yk.replace('_', ' ').title()} by {xk.replace('_', ' ').title()}",
+                "data":  [{"name": _sanitize_user_text(str(r.get(xk) or "Unspecified")), "value": round(float(r.get(yk) or 0), 2)} for r in sql_rows],
+            })
+        else:
+            vizs.append({
+                "type":  "bar_chart",
+                "title": f"{yk.replace('_', ' ').title()} by {xk.replace('_', ' ').title()}",
+                "xKey":  xk,
+                "yKey":  yk,
+                "data":  [{xk: _sanitize_user_text(str(r.get(xk) or "Unspecified")), yk: round(float(r.get(yk) or 0), 2)} for r in sql_rows[:15]],
+            })
+
+    vizs.append(table_vis)
+    return vizs
+
+
+def _deterministic_answer_from_sql(sql_rows, question, ftype):
+    if not sql_rows:
+        return "No matching records were found in the dataset for this query.", [
+            f"{ftype} are the top voucher types by transaction amount?",
+            f"{ftype} items hold the highest closing stock value?",
+            f"{ftype} parties contribute the most revenue?",
+            f"{ftype} is the monthly voucher count trend?",
+            f"{ftype} are the debit versus credit ledger totals?"
+        ]
+    lines = []
+    if len(sql_rows) == 1:
+        parts = [f"{k.replace('_', ' ').title()}: {_fmt_metric_for_prose(k, v)}" for k, v in sql_rows[0].items()]
+        lines.append("Here are the exact figures for your query:\n• " + "\n• ".join(parts))
+    else:
+        lines.append(f"Here are the exact results ({len(sql_rows)} rows):")
+        for r in sql_rows[:20]:
+            parts = [f"{k.replace('_', ' ').title()}: {_fmt_metric_for_prose(k, v)}" for k, v in r.items()]
+            lines.append("• " + " | ".join(parts))
+    return _sanitize_user_text("\n".join(lines)), [
+        f"{ftype} is the monthly breakdown of these figures?",
+        f"{ftype} are the top 5 parties contributing to this total?",
+        f"{ftype} stock groups account for the highest closing value?",
+        f"{ftype} voucher types have the most transactions?",
+        f"{ftype} items drive the highest billed quantity?"
+    ]
+
+
+# ══════════════════════════════════════════════════════
+# AUTO CHAT HISTORY SAVE (Exact rag_fix.txt Schema)
+# ══════════════════════════════════════════════════════
+
+_UNIQUE_FIXED = False
+
+def _ensure_no_unique_on_chat_id(get_fn):
+    global _UNIQUE_FIXED
+    if _UNIQUE_FIXED:
+        return
+    conn = cur = None
+    try:
+        conn = get_fn()
+        cur  = conn.cursor()
+        cur.execute("""
+            SELECT INDEX_NAME FROM information_schema.STATISTICS
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME   = 'session_chat_history'
+              AND INDEX_NAME   = 'chat_id'
+              AND NON_UNIQUE   = 0
+            LIMIT 1
+        """)
+        if cur.fetchone():
+            cur.execute("ALTER TABLE session_chat_history DROP INDEX chat_id")
+            conn.commit()
+        _UNIQUE_FIXED = True
+    except Exception:
+        _UNIQUE_FIXED = True
+    finally:
+        if cur:  cur.close()
+        if conn: conn.close()
+
+
+_HISTORY_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS session_chat_history (
+    id                  INT AUTO_INCREMENT PRIMARY KEY,
+    session_id          VARCHAR(100) NOT NULL,
+    user_id             INT          NOT NULL,
+    turn_index          INT          NOT NULL DEFAULT 0,
+    visit_number        INT          NOT NULL DEFAULT 1,
+    local_turn_index    INT          NOT NULL DEFAULT 0,
+    question            TEXT         NOT NULL,
+    answer              LONGTEXT     NOT NULL,
+    follow_up_questions JSON         DEFAULT NULL,
+    intent              VARCHAR(50)  DEFAULT NULL,
+    mode                VARCHAR(30)  DEFAULT 'answer',
+    login_token         VARCHAR(255) DEFAULT NULL,
+    chat_id             VARCHAR(64)  DEFAULT NULL,
+    visualizations      JSON         DEFAULT NULL,
+    created_at          DATETIME     DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_session      (session_id),
+    INDEX idx_user         (user_id),
+    INDEX idx_session_user (session_id, user_id),
+    INDEX idx_chat_id      (chat_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+
+def _resolve_chat_id(get_fn, session_id, user_id, source_chat_id, force_new=False, visit_number=None):
+    conn = cur = None
+    try:
+        conn = get_fn()
+        cur  = conn.cursor(dictionary=True)
+        cur.execute(_HISTORY_TABLE_SQL)
+        today = date.today()
+
+        if force_new:
+            return uuid.uuid4().hex[:32], True
+
+        if visit_number:
+            cur.execute("""
+                SELECT chat_id FROM session_chat_history
+                WHERE session_id = %s AND user_id = %s AND visit_number = %s
+                ORDER BY id DESC LIMIT 1
+            """, (session_id, int(user_id), int(visit_number)))
+            v_row = cur.fetchone()
+            if v_row and v_row["chat_id"]:
+                return v_row["chat_id"], False
+
+        if source_chat_id:
+            cur.execute("""
+                SELECT chat_id, created_at FROM session_chat_history
+                WHERE chat_id = %s AND user_id = %s
+                ORDER BY id DESC LIMIT 1
+            """, (source_chat_id, int(user_id)))
+            src = cur.fetchone()
+            if not src:
+                return uuid.uuid4().hex[:32], True
+            if src["created_at"].date() == today:
+                return source_chat_id, False
+
+            new_id = uuid.uuid4().hex[:32]
+            cur.execute("""
+                SELECT session_id, user_id, question, answer,
+                       follow_up_questions, intent, mode, login_token, visualizations
+                FROM session_chat_history
+                WHERE chat_id = %s AND user_id = %s ORDER BY turn_index ASC
+            """, (source_chat_id, int(user_id)))
+            for i, r in enumerate(cur.fetchall()):
+                cur.execute("""
+                    INSERT INTO session_chat_history
+                        (session_id,user_id,turn_index,visit_number,local_turn_index,
+                         question,answer,follow_up_questions,intent,mode,
+                         login_token,chat_id,visualizations,created_at)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
+                """, (r["session_id"] or session_id, int(user_id), i, 1, i,
+                      r["question"], r["answer"], r["follow_up_questions"],
+                      r["intent"], r["mode"], r["login_token"],
+                      new_id, r["visualizations"]))
+            conn.commit()
+            return new_id, True
+
+        if not force_new:
+            cur.execute("""
+                SELECT chat_id FROM session_chat_history
+                WHERE session_id = %s AND user_id = %s AND DATE(created_at) = %s
+                ORDER BY id DESC LIMIT 1
+            """, (session_id, int(user_id), today.isoformat()))
+            today_row = cur.fetchone()
+            if today_row and today_row.get("chat_id"):
+                return today_row["chat_id"], False
+
+        return uuid.uuid4().hex[:32], True
+    except Exception as e:
+        print(f"[ChatID] error: {e}")
+        return uuid.uuid4().hex[:32], True
+    finally:
+        if cur:  cur.close()
+        if conn: conn.close()
+
+
+def _save_history(get_fn, session_id, user_id, question, answer,
+                  follow_ups, intent, mode,
+                  login_token=None, visualizations=None, chat_id=None):
+    if not user_id:
+        return 1
+    _ensure_no_unique_on_chat_id(get_fn)
+    conn = cur = None
+    visit = 1
+    try:
+        conn = get_fn()
+        cur  = conn.cursor(dictionary=True)
+        eid  = chat_id or session_id
+
+        cur.execute("""
+            SELECT turn_index, visit_number, local_turn_index, created_at, login_token
+            FROM session_chat_history
+            WHERE chat_id = %s AND user_id = %s
+            ORDER BY id DESC LIMIT 1
+        """, (eid, int(user_id)))
+        last = cur.fetchone()
+
+        if last:
+            turn  = last["turn_index"] + 1
+            diff  = datetime.now() - last["created_at"]
+            new_v = (login_token is not None and last["login_token"] != login_token) or diff.total_seconds() > 3600
+            visit = last["visit_number"] + (1 if new_v else 0)
+            local = 0 if new_v else last["local_turn_index"] + 1
+        else:
+            turn = local = 0
+            cur.execute("""
+                SELECT COALESCE(MAX(visit_number), 0) AS max_v
+                FROM session_chat_history
+                WHERE session_id = %s AND user_id = %s
+            """, (session_id, int(user_id)))
+            max_v_row = cur.fetchone()
+            visit = (max_v_row["max_v"] + 1) if max_v_row else 1
+
+        cur.execute("""
+            INSERT INTO session_chat_history
+                (session_id,user_id,turn_index,visit_number,local_turn_index,
+                 question,answer,follow_up_questions,intent,mode,
+                 login_token,chat_id,visualizations)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        """, (session_id, int(user_id), turn, visit, local,
+              question, answer,
+              json.dumps(follow_ups)     if follow_ups     else None,
+              intent or None, mode, login_token, eid,
+              json.dumps(visualizations) if visualizations else None))
+        conn.commit()
+    except Exception as e:
+        print(f"[History] save error: {e}")
+    finally:
+        if cur:  cur.close()
+        if conn: conn.close()
+    return visit
+
+
+# ══════════════════════════════════════════════════
+# LLM CALLER & PROSE FORMATTER
+# ══════════════════════════════════════════════════
+
+SYS = """You are a senior business intelligence analyst.
+Rules:
+1. Report EVERY relevant number and FULL entity name from the provided data accurately.
+2. The `answer` value in your JSON MUST be plain human-readable English text (with bullet points • for multi-item lists) — NEVER put JSON objects, `{...}`, `[...]`, or raw code inside `answer`.
+3. NEVER mention DB table names, column names, SQL queries, or internal tags.
+4. NEVER use markdown backticks (`). Return ONLY valid JSON."""
+
+
+def _mistral(system, user, retries=1):
+    if len(user) > 16000:
+        user = user[:16000]
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user",   "content": user}
+    ]
+    for attempt in range(retries + 1):
+        try:
+            response = call_llm_chat(messages, json_mode=True, temperature=0.0)
+            if not response:
+                return None
+            s = response.strip()
+            if s.startswith("```"):
+                s = re.sub(r'^```[a-zA-Z]*', '', s).strip()
+                if s.endswith("```"):
+                    s = s[:-3].strip()
+            parsed = json.loads(s)
+            if isinstance(parsed, dict) and parsed.get("error"):
+                if attempt == retries:
+                    return None
+                time.sleep(0.5)
+                continue
+            return parsed
+        except Exception as e:
+            print(f"[LLM] error attempt {attempt+1}: {e}")
+            if attempt == retries:
+                return None
+            time.sleep(0.5)
+    return None
+
+
+def _history(raw):
+    if not raw or not isinstance(raw, list):
+        return ""
+    lines = [
+        f"{str(t.get('role', 'user')).capitalize()}: {str(t.get('content', ''))}"
+        for t in raw[-6:] if isinstance(t, dict)
+    ]
+    return ("Chat history:\n" + "\n".join(lines) + "\n\n") if lines else ""
+
+
+def _to_str(val):
+    return _unwrap_json_to_prose(val)
+
+
+def _normalize_visualizations(viz_list):
+    if not isinstance(viz_list, list):
+        return []
+    normalized = []
+    for v in viz_list:
+        if not isinstance(v, dict):
+            continue
+        vtype = str(v.get("type", "")).lower()
+        if vtype in ("bar", "barchart", "bar-chart"):     vtype = "bar_chart"
+        elif vtype in ("line", "linechart", "line-chart"): vtype = "line_chart"
+        elif vtype in ("pie", "piechart", "pie-chart"):   vtype = "pie_chart"
+        elif vtype in ("table", "grid"):                  vtype = "table"
+        item = {"type": vtype, "title": _sanitize_user_text(str(v.get("title", "")))}
+        if vtype in ("bar_chart", "line_chart"):
+            item["xKey"] = v.get("xKey", "")
+            item["yKey"] = v.get("yKey", "")
+            if v.get("seriesKey"):
+                item["seriesKey"] = v["seriesKey"]
+            item["data"] = v.get("data", [])
+        elif vtype == "pie_chart":
+            item["data"] = v.get("data", [])
+        elif vtype == "table":
+            item["columns"] = v.get("columns", [])
+            item["data"]    = v.get("data", [])
+        elif vtype == "kpi":
+            item["value"]       = _sanitize_user_text(str(v.get("value", "")))
+            item["description"] = _sanitize_user_text(str(v.get("description", "")))
+            item["trend"]       = v.get("trend", "neutral")
+        normalized.append(item)
+    return normalized
+
+
+def _safe_visualizations(vizs):
+    return [v for v in vizs if isinstance(v, dict) and v.get("type") and v.get("title")]
+
+
+# ══════════════════════════════════════════════════
+# MAIN CONTROLLER (rag_fix.txt Contract)
+# ══════════════════════════════════════════════════════
+
+def session_rag_chat_controller(get_connection_func):
+    req_t0         = time.time()
+    data           = request.json or {}
+    session_id     = (data.get("session_id")     or "").strip()
+    question       = (data.get("question")       or "").strip()
+    history        = data.get("chat_history", [])
+    user_id        = data.get("user_id")
+    login_token    = data.get("login_token")
+    source_chat_id = (data.get("source_chat_id") or "").strip() or None
+
+    if not session_id:
+        return jsonify({"status": "failed", "statusCode": 400, "message": "session_id is required"}), 400
+
+    if user_id:
+        try:
+            from controllers.pricing_controller import get_usage_and_limits
+            usage_res = get_usage_and_limits(user_id)
+            if usage_res.get("status") == "success":
+                q_metric = usage_res["usage_stats"]["metrics"]["queries"]
+                if q_metric["total"] != -1 and q_metric["used"] >= q_metric["total"]:
+                    return jsonify({"status": "error", "message": "Daily query limit exceeded based on your active plan."}), 403
+        except Exception as e:
+            print(f"[RAG] usage check skip: {e}")
+
+    try:
+        conn_fix = get_connection_func()
+        cur_fix  = conn_fix.cursor(dictionary=True)
+        cur_fix.execute("SELECT id FROM workspaces WHERE session_id = %s", (session_id,))
+        if not cur_fix.fetchone():
+            cur_fix.execute("SELECT session_id FROM session_chat_history WHERE chat_id = %s LIMIT 1", (session_id,))
+            hr = cur_fix.fetchone()
+            if hr and hr.get("session_id"):
+                if not source_chat_id:
+                    source_chat_id = session_id
+                session_id = hr["session_id"]
+    except Exception:
+        pass
+    finally:
+        if 'cur_fix' in locals() and cur_fix:   cur_fix.close()
+        if 'conn_fix' in locals() and conn_fix: conn_fix.close()
+
+    active_chat_id = None
+    force_new      = str(data.get("is_new_query")).lower() == "true"
+    visit_number   = data.get("visit_number")
+    if user_id:
+        active_chat_id, _ = _resolve_chat_id(
+            get_connection_func, session_id, user_id, source_chat_id, force_new, visit_number
+        )
+
+    if question and _is_greet(question):
+        return jsonify({
+            "status": "success", "statusCode": 200,
+            "answer": "Hi! I'm your business intelligence assistant. Ask me anything about your vouchers, items, parties, stock, or ledgers!",
+            "follow_up_questions": [
+                "What is the total voucher transaction amount and closing stock value?",
+                "Where are the highest-value sales and stock groups concentrated?",
+                "Why did monthly voucher volume peak during the busiest month?",
+            ],
+            "chat_id": active_chat_id
+        }), 200
+
+    try:
+        meta = _get_db_meta_fast(session_id, get_connection_func)
+    except Exception as e:
+        return jsonify({"status": "error", "statusCode": 500, "message": f"Metadata error: {e}"}), 500
+
+    if not meta.get("table_cols"):
+        all_chunks, bm25_idx, col = _build_store(session_id, get_connection_func, meta)
+        if not all_chunks:
+            return jsonify({"status": "no_data", "statusCode": 200, "session_id": session_id, "message": "No data found for this session."}), 200
+
+    # Suggest mode
+    if not question:
+        res = _mistral(SYS, f"""
+Dataset Summary:
+{meta["suggest_text"]}
+
+Generate exactly 5 plain-English "What " questions about real business metrics in the summary above (totals, top items, parties, stock values, monthly trends, debit/credit balances).
+ALL 5 MUST start with "What ". NEVER mention table names, column names, or backticks.
+Return ONLY JSON: {{"suggested_questions":["What ...?","What ...?","What ...?","What ...?","What ...?"]}}
+""", retries=1)
+        if not res:
+            return jsonify({"status": "error", "statusCode": 500, "message": "LLM failed"}), 500
+        return jsonify({
+            "status":              "success",
+            "statusCode":          200,
+            "suggested_questions": _sanitize_list(res.get("suggested_questions", [])),
+            "chat_id":             active_chat_id
+        }), 200
+
+    hist         = _history(history)
+    sql_rows     = []
+    sql_used     = ""
+    sql_err      = None
+    sql_used     = None
+    use_sql_path = _should_use_sql(question, meta)
+
+    if use_sql_path:
+        sql_used, sql_rows, sql_err = _run_dynamic_sql(question, hist, meta, get_connection_func)
+        intent_label = "aggregation"
+    else:
+        intent_label = "insight"
+
+    if use_sql_path:
+        if sql_rows:
+            # Clean human-readable rows (NO json.dumps -> prevents LLM echoing raw JSON!)
+            context = _format_sql_rows_for_llm(sql_rows)
+        elif not sql_err:
+            context = "Query completed with 0 matching records for the requested filter."
+        else:
+            context = f"Could not compute exact database result ({sql_err}). Do NOT invent numbers; ask the user to clarify."
+    else:
+        all_chunks, bm25_idx, col = _build_store(session_id, get_connection_func, meta)
+        context = _retrieve_rag(all_chunks, bm25_idx, col, question) if all_chunks else ""
+
+    # Graph mode
+    if _is_graph(question):
+        ftype        = _next_followup_type(session_id)
+        followup_ins = _followup_instruction(ftype)
+        if sql_rows:
+            keys   = list(sql_rows[0].keys())
+            num_ks = [k for k in keys if any(isinstance(r.get(k), (int, float)) for r in sql_rows)]
+            cat_ks = [k for k in keys if k not in num_ks]
+            if cat_ks and num_ks and len(sql_rows) > 1:
+                xk, yk = cat_ks[0], num_ks[0]
+                ctype = "line" if any(t in xk.lower() or t in question.lower() for t in ("month", "date", "year", "trend")) else ("pie" if "pie" in question.lower() else "bar")
+                fuq = _sanitize_list([
+                    f"{ftype} is the trend across different periods?",
+                    f"{ftype} categories contribute the largest share?",
+                    f"{ftype} are the bottom performers?",
+                    f"{ftype} is the overall total across all entries?",
+                    f"{ftype} parties or items drive the top value?"
+                ])
+                chart_payload = {
+                    "chart_type":  ctype,
+                    "title":       _sanitize_user_text(f"{yk.replace('_', ' ').title()} by {xk.replace('_', ' ').title()}"),
+                    "labels":      [_sanitize_user_text(str(r.get(xk) or "Unspecified")) for r in sql_rows],
+                    "datasets":    [{"label": yk.replace("_", " ").title(), "data": [round(float(r.get(yk) or 0), 2) for r in sql_rows]}],
+                    "source_note": ""
+                }
+                _advance_turn(session_id)
+                actual_visit = _save_history(
+                    get_connection_func, session_id, user_id, question,
+                    json.dumps(chart_payload["datasets"]), fuq, intent_label, "graph",
+                    login_token=login_token, chat_id=active_chat_id
+                )
+                return jsonify({
+                    "status": "success", "statusCode": 200,
+                    "chart_data": chart_payload, "follow_up_questions": fuq,
+                    "chat_id": active_chat_id, "visit_number": actual_visit
+                }), 200
+
+        res = _mistral(SYS, f"""
+Data:\n{context}\n\n{hist}Chart request: "{question}"
+Extract exact values and FULL names. No table/column names, no backticks.
+{followup_ins}
+Return ONLY JSON: {{"chart_type":"bar"|"line"|"pie","title":"...","labels":[...],"datasets":[{{"label":"...","data":[...]}}],"source_note":"","follow_up_questions":["{ftype} ...?","{ftype} ...?","{ftype} ...?","{ftype} ...?","{ftype} ...?"]}}
+""")
+        if not res:
+            return jsonify({"status": "error", "statusCode": 500, "message": "LLM failed"}), 500
+        _advance_turn(session_id)
+        fuq = _sanitize_list(res.get("follow_up_questions", []))
+        actual_visit = _save_history(
+            get_connection_func, session_id, user_id, question,
+            json.dumps(res.get("datasets", [])), fuq, intent_label, "graph",
+            login_token=login_token, chat_id=active_chat_id
+        )
+        return jsonify({
+            "status": "success", "statusCode": 200,
+            "chart_data": {
+                "chart_type":  res.get("chart_type"),
+                "title":       _sanitize_user_text(res.get("title", "")),
+                "labels":      [_sanitize_user_text(str(x)) for x in res.get("labels", [])],
+                "datasets":    res.get("datasets", []),
+                "source_note": ""
+            },
+            "follow_up_questions": fuq, "chat_id": active_chat_id, "visit_number": actual_visit
+        }), 200
+
+    # Report mode
+    if _is_report(question):
+        ftype        = _next_followup_type(session_id)
+        followup_ins = _followup_instruction(ftype)
+        res = _mistral(SYS, f"""
+Data:\n{context}\n\n{hist}Report request: "{question}"
+Write a crisp executive report in plain English with exact numbers and FULL names. No JSON inside text, no table/column names, no backticks.
+{followup_ins}
+Return ONLY JSON: {{"report_title":"...","sections":[{{"heading":"...","content":"..."}}],"key_findings":["...","...","..."],"follow_up_questions":["{ftype} ...?","{ftype} ...?","{ftype} ...?","{ftype} ...?","{ftype} ...?"]}}
+""")
+        if not res:
+            return jsonify({"status": "error", "statusCode": 500, "message": "LLM failed"}), 500
+        _advance_turn(session_id)
+        fuq          = _sanitize_list(res.get("follow_up_questions", []))
+        title        = _sanitize_user_text(res.get("report_title", ""))
+        sections     = [{"heading": _sanitize_user_text(str(s.get("heading", ""))), "content": _sanitize_user_text(str(s.get("content", "")))} for s in res.get("sections", []) if isinstance(s, dict)]
+        key_findings = _sanitize_list(res.get("key_findings", []))
+        md_lines     = ([f"## {title}\n"] if title else []) + [
+            x for sec in sections for x in (
+                [f"### {sec['heading']}"] if sec.get("heading") else []
+            ) + ([f"{sec['content']}\n"] if sec.get("content") else [])
+        ] + (["### Key Findings"] + [f"- {kf}" for kf in key_findings] if key_findings else [])
+        full_report_md = _sanitize_user_text("\n".join(md_lines))
+        actual_visit = _save_history(
+            get_connection_func, session_id, user_id, question, full_report_md,
+            fuq, intent_label, "report", login_token=login_token, chat_id=active_chat_id
+        )
+        return jsonify({
+            "status": "success", "statusCode": 200, "answer": full_report_md,
+            "report": {"title": title, "sections": sections, "key_findings": key_findings},
+            "follow_up_questions": fuq, "chat_id": active_chat_id, "visit_number": actual_visit
+        }), 200
+
+    # Answer mode
+    ftype        = _next_followup_type(session_id)
+    followup_ins = _followup_instruction(ftype)
+
+    if sql_rows:
+        visualizations  = _build_visualizations_from_sql(sql_rows, question)
+        viz_prompt_part = ""
+        viz_schema_part = ""
+    else:
+        visualizations  = []
+        viz_prompt_part = "4. Include `visualizations` only if retrieved data supports a table or chart."
+        viz_schema_part = ',"visualizations":[]'
+
+    res = _mistral(SYS, f"""
+Data:
+{context}
+
+{hist}Question: "{question}"
+
+INSTRUCTIONS:
+1. Answer EVERY part of the question completely and accurately using the exact values and FULL names in Data above (include bullet points • when multiple items/rows are present).
+2. Write clean natural English prose ONLY inside `answer` — NEVER write JSON syntax ({{...}} or [...]), NEVER mention table names or column names, NEVER use backticks (`).
+3. {followup_ins}
+{viz_prompt_part}
+
+Return ONLY valid JSON:
+{{"answer":"Plain English summary and bullet points here...","follow_up_questions":["{ftype} ...?","{ftype} ...?","{ftype} ...?","{ftype} ...?","{ftype} ...?"]{viz_schema_part}}}
+""")
+
+    if not res:
+        if sql_rows:
+            clean_answer, fuq = _deterministic_answer_from_sql(sql_rows, question, ftype)
+        else:
+            return jsonify({"status": "error", "statusCode": 500, "message": "LLM failed"}), 500
+    else:
+        raw_ans = res.get("answer")
+        if raw_ans is None or str(raw_ans).strip() == "":
+            # LLM omitted 'answer' or returned another JSON shape -> convert cleanly
+            if sql_rows:
+                clean_answer, _fb_fuq = _deterministic_answer_from_sql(sql_rows, question, ftype)
+            else:
+                clean_answer = _sanitize_user_text(_to_str(res))
+        else:
+            clean_answer = _sanitize_user_text(_to_str(raw_ans))
+
+        # Safety check: if after unwrapping it STILL looks empty or corrupted, use SQL prose fallback
+        if (not clean_answer or clean_answer.lstrip().startswith("{")) and sql_rows:
+            clean_answer, _ = _deterministic_answer_from_sql(sql_rows, question, ftype)
+
+        fuq = _sanitize_list(res.get("follow_up_questions", []))
+        if not fuq and sql_rows:
+            _, fuq = _deterministic_answer_from_sql(sql_rows, question, ftype)
+        if not visualizations and isinstance(res.get("visualizations"), list):
+            visualizations = _safe_visualizations(_normalize_visualizations(res["visualizations"]))
+
+    _advance_turn(session_id)
+    actual_visit = _save_history(
+        get_connection_func, session_id, user_id, question, clean_answer,
+        fuq, intent_label, "answer", login_token=login_token,
+        visualizations=visualizations, chat_id=active_chat_id
+    )
+
+    print(f"[RAG] Total request time: {time.time() - req_t0:.2f}s (SQL rows={len(sql_rows)})")
+    return jsonify({
+        "status":              "success",
+        "statusCode":          200,
+        "answer":              clean_answer,
+        "sql_query":           sql_used,
+        "follow_up_questions": fuq,
+        "visualizations":      visualizations,
+        "chat_id":             active_chat_id,
+        "visit_number":        actual_visit
+    }), 200

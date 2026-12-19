@@ -1,0 +1,1023 @@
+import os
+import re
+import json
+import uuid
+import hashlib
+import mysql.connector
+from flask import request, jsonify
+from pyvis.network import Network
+from arango import ArangoClient
+from database.config import (
+    MYSQL_CONFIG,
+    GRAPH_FOLDER, BASE_URL,
+    ARANGO_HOST, ARANGO_USER, ARANGO_PASS, ARANGO_DB
+)
+
+MAX_ROWS = 100
+MAX_CTX_CHARS = 80000
+
+# Operational/metadata tables from RalliWolf schema — skip from business analysis & K-Graph noise
+SKIP_TABLES = {"sync_config", "sync_logs", "tally_table_metadata"}
+
+# Dimensional / low-cardinality columns whose values make clean leaf nodes in K-Graph
+LEAF_VALUE_COLS = {
+    "COMPANY_NAME", "VOUCHERTYPENAME", "VOUCHERTYPE",
+    "STKGP1", "STKGP2", "STKGP3", "STKGP4", "STKCATX", "VENDOR", "STKUNIT",
+    "LEDGERPARENT", "LEDGERPARENT_2", "LEDGERPARENT_3", "COUNTRY",
+    "GODOWN", "INOUT", "AMOUNTDRCR", "OPENINGBALANCEDRCR", "CLOSINGBALANCEDRCR",
+    "PARTYSTATE", "BILLTOSTATE", "SHIPTOPARTYSTATE", "ISPARTYLEDGER"
+}
+
+# Verified business relationships in RalliWolf Tally schema (logical table/column names)
+RALLIWOLF_KNOWN_RELATIONS = [
+    {"table1": "vchinvline",        "column1": "ITEMMASTERID",      "table2": "itemmaster",   "column2": "MASTERID"},
+    {"table1": "vchinvstkjrnlline", "column1": "ITEMMASTERID",      "table2": "itemmaster",   "column2": "MASTERID"},
+    {"table1": "vchinvline",        "column1": "VOUCHERMASTERID",   "table2": "vchlevelline", "column2": "VOUCHERMASTERID"},
+    {"table1": "vchinvstkjrnlline", "column1": "VOUCHERMASTERID",   "table2": "vchlevelline", "column2": "VOUCHERMASTERID"},
+    {"table1": "vchledline",        "column1": "VOUCHERMASTERID",   "table2": "vchlevelline", "column2": "VOUCHERMASTERID"},
+    {"table1": "vchledline",        "column1": "LEDGERMASTERID",    "table2": "ledgermaster", "column2": "MASTERID"},
+    {"table1": "vchinvline",        "column1": "ACCLEDGERMASTERID", "table2": "ledgermaster", "column2": "MASTERID"},
+    {"table1": "vchlevelline",      "column1": "PARTYMASTERID",     "table2": "ledgermaster", "column2": "MASTERID"},
+    {"table1": "vchbillline",       "column1": "VOUCHERMASTERID",   "table2": "vchlevelline", "column2": "VOUCHERMASTERID"},
+    {"table1": "vchbillline",       "column1": "LEDGERMASTERID",    "table2": "ledgermaster", "column2": "MASTERID"},
+]
+
+
+def _is_skip_table(table_name: str) -> bool:
+    tl = str(table_name).lower()
+    return tl in SKIP_TABLES or any(tl.endswith("_" + s) for s in SKIP_TABLES)
+
+
+def _resolve_table_name(available_tables: list, logical_name: str):
+    """Match exact name or `<db>_<logical_name>` case-insensitively."""
+    ln = logical_name.lower()
+    for t in available_tables:
+        if t.lower() == ln:
+            return t
+    for t in available_tables:
+        if t.lower().endswith("_" + ln):
+            return t
+    return None
+
+
+def _resolve_column_name(cols: list, target_col: str):
+    tc = target_col.lower()
+    for c in cols:
+        if c.lower() == tc:
+            return c
+    return None
+
+
+def _parse_json_safe(text: str):
+    if not text:
+        return None
+    s = text.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[a-zA-Z]*", "", s).strip()
+        if s.endswith("```"):
+            s = s[:-3].strip()
+    try:
+        return json.loads(s)
+    except Exception:
+        return None
+
+
+# ══════════════════════════════════════════════════════
+# RELATIONSHIP DETECTION (RalliWolf / Tally Aware)
+# ══════════════════════════════════════════════════════
+
+def detect_table_relationships(table_columns: dict) -> list:
+    actual_tables = list(table_columns.keys())
+    relationships = []
+    seen_pairs = set()
+
+    for rel in RALLIWOLF_KNOWN_RELATIONS:
+        t1 = _resolve_table_name(actual_tables, rel["table1"])
+        t2 = _resolve_table_name(actual_tables, rel["table2"])
+        if not t1 or not t2 or t1 == t2:
+            continue
+        c1 = _resolve_column_name(table_columns.get(t1, []), rel["column1"])
+        c2 = _resolve_column_name(table_columns.get(t2, []), rel["column2"])
+        if c1 and c2:
+            pair_key = tuple(sorted([(t1, c1), (t2, c2)]))
+            if pair_key not in seen_pairs:
+                seen_pairs.add(pair_key)
+                relationships.append({"table1": t1, "column1": c1, "table2": t2, "column2": c2})
+
+    filtered_schema = {
+        t: [c for c in cols if c.lower() != "id"]
+        for t, cols in table_columns.items()
+        if not _is_skip_table(t)
+    }
+    if len(filtered_schema) < 2:
+        return relationships
+
+    prompt = f"""
+You are a Tally ERP & relational database expert.
+Find valid foreign-key / join relationships between the tables below.
+
+RULES:
+- NEVER join tables on auto-increment surrogate `id` columns.
+- Prefer Tally master/voucher keys: `ITEMMASTERID` -> `itemmaster.MASTERID`, `LEDGERMASTERID` / `ACCLEDGERMASTERID` / `PARTYMASTERID` -> `ledgermaster.MASTERID`, `VOUCHERMASTERID` -> `vchlevelline.VOUCHERMASTERID`.
+- Only return column names that actually exist in the listed tables.
+
+Return ONLY JSON:
+{{
+  "relationships": [
+    {{"table1": "table_name", "column1": "column", "table2": "table_name", "column2": "column"}}
+  ]
+}}
+
+Tables and columns:
+{json.dumps(filtered_schema, indent=2)}
+"""
+    try:
+        from model.llm_client import call_llm_chat
+        text = call_llm_chat(
+            [{"role": "user", "content": prompt}],
+            json_mode=True, temperature=0.0, scenario="analysis"
+        )
+        data = _parse_json_safe(text) or {}
+        for r in data.get("relationships", []):
+            t1, c1, t2, c2 = r.get("table1"), r.get("column1"), r.get("table2"), r.get("column2")
+            if not all([t1, c1, t2, c2]) or t1 == t2:
+                continue
+            if c1.lower() == "id" or c2.lower() == "id":
+                continue
+            if c1 in table_columns.get(t1, []) and c2 in table_columns.get(t2, []):
+                pair_key = tuple(sorted([(t1, c1), (t2, c2)]))
+                if pair_key not in seen_pairs:
+                    seen_pairs.add(pair_key)
+                    relationships.append({"table1": t1, "column1": c1, "table2": t2, "column2": c2})
+    except Exception as e:
+        print("Relationship detection error:", e)
+
+    return relationships
+
+
+# ══════════════════════════════════════════════════════
+# KNOWLEDGE GRAPH BUILDER (PyVis + ArangoDB)
+# ══════════════════════════════════════════════════════
+
+def _safe_key(val: str) -> str:
+    """ArangoDB _key allows only [a-zA-Z0-9_:.@()-]+ and max 254 bytes."""
+    cleaned = re.sub(r'[^a-zA-Z0-9_:.@()-]', '_', str(val))
+    if len(cleaned) > 200:
+        digest = hashlib.md5(str(val).encode()).hexdigest()[:12]
+        cleaned = f"{cleaned[:185]}_{digest}"
+    return cleaned
+
+
+def _sync_to_arango(session_id: str, nodes: list, edges: list, target_arango_db: str = None):
+    print(f"[ArangoDB] Connecting to {ARANGO_HOST} ...")
+    client = ArangoClient(hosts=ARANGO_HOST)
+    sys_db = client.db('_system', username=ARANGO_USER, password=ARANGO_PASS)
+
+    db_to_use = target_arango_db if target_arango_db else ARANGO_DB
+    if not sys_db.has_database(db_to_use):
+        sys_db.create_database(db_to_use)
+
+    db = client.db(db_to_use, username=ARANGO_USER, password=ARANGO_PASS)
+
+    nodes_col_name = "session_nodes"
+    edges_col_name = "session_edges"
+    if not db.has_collection(nodes_col_name):
+        db.create_collection(nodes_col_name)
+    if not db.has_collection(edges_col_name):
+        db.create_collection(edges_col_name, edge=True)
+
+    graph_name = "SessionGraph"
+    if not db.has_graph(graph_name):
+        db.create_graph(
+            graph_name,
+            edge_definitions=[{
+                "edge_collection": edges_col_name,
+                "from_vertex_collections": [nodes_col_name],
+                "to_vertex_collections": [nodes_col_name]
+            }]
+        )
+
+    from database.kgraph_backup_service import backup_kgraph_collections
+    backup_kgraph_collections(db, nodes_col_name, edges_col_name)
+
+    nodes_col = db.collection(nodes_col_name)
+    edges_col = db.collection(edges_col_name)
+
+    for n in nodes:
+        key = _safe_key(n["id"])
+        doc = {
+            "_key": key,
+            "session_id": session_id,
+            "label": n.get("label", ""),
+            "original_id": n["id"],
+            "type": n.get("node_type") or n.get("type") or "entity"
+        }
+        try:
+            if nodes_col.has(key):
+                nodes_col.update(doc)
+            else:
+                nodes_col.insert(doc)
+        except Exception as e:
+            print(f"[ArangoDB] skip node {key}: {e}")
+
+    for e in edges:
+        from_key = _safe_key(e["from"])
+        to_key = _safe_key(e["to"])
+        edge_key = _safe_key(f"{from_key}_to_{to_key}")
+        doc = {
+            "_key": edge_key,
+            "_from": f"{nodes_col_name}/{from_key}",
+            "_to": f"{nodes_col_name}/{to_key}",
+            "session_id": session_id,
+            "label": e.get("label", "relation"),
+            "title": e.get("title", "")
+        }
+        try:
+            if edges_col.has(edge_key):
+                edges_col.update(doc)
+            else:
+                edges_col.insert(doc)
+        except Exception as ex:
+            print(f"[ArangoDB] skip edge {edge_key}: {ex}")
+
+    print("[ArangoDB] Sync Complete!")
+
+
+def generate_session_graph(session_id, web_data, db_data, target_arango_db=None):
+    net = Network(height="850px", width="100%", bgcolor="#222222", font_color="white", directed=False)
+
+    SESSION_STYLE = {"color": "#00bfa5", "size": 35}
+    TOPIC_STYLE   = {"color": "#ff4081", "size": 20}
+    DB_STYLE      = {"color": "#2979ff", "size": 25}
+    TABLE_STYLE   = {"color": "#ffc107", "size": 18}
+
+    session_node = f"session_{session_id}"
+    net.add_node(session_node, label=f"Session {session_id[:8]}", node_type="session", **SESSION_STYLE)
+    added_node_ids = {session_node}
+
+    for w in web_data:
+        topic = w["topic"]
+        net.add_node(topic, label=topic, node_type="web_topic", **TOPIC_STYLE)
+        added_node_ids.add(topic)
+        net.add_edge(session_node, topic, label="has_topic")
+        for item in w["items"]:
+            title = item["title"][:40]
+            net.add_node(title, label=title, node_type="web_item")
+            added_node_ids.add(title)
+            net.add_edge(topic, title, label="has_article")
+
+    table_columns = {}
+    for db in db_data:
+        db_name = db["external_database"]
+        display_name = db.get("display_name", db_name)
+        net.add_node(db_name, label=display_name, node_type="database", **DB_STYLE)
+        added_node_ids.add(db_name)
+        net.add_edge(session_node, db_name, label="has_database")
+
+        for table in db["tables"]:
+            tname = table["table_name"]
+            if _is_skip_table(tname):
+                continue
+            columns = table.get("columns", [])
+            table_columns[tname] = columns
+
+            net.add_node(tname, label=f"{tname} ({table['row_count']})", shape="box", node_type="table", **TABLE_STYLE)
+            added_node_ids.add(tname)
+            net.add_edge(db_name, tname, label="has_table")
+
+            sample_rows = table.get("sample_rows", [])
+            for col in columns:
+                col_node = f"{tname}.{col}"
+                net.add_node(col_node, label=col, color="#9ccc65", size=10, node_type="column")
+                added_node_ids.add(col_node)
+                net.add_edge(tname, col_node, label="has_column")
+
+                if col.upper() in LEAF_VALUE_COLS:
+                    added_vals = set()
+                    for row in sample_rows:
+                        val = row.get(col)
+                        if val is not None and str(val).strip():
+                            val_str = str(val).strip()
+                            if len(val_str) > 25:
+                                val_str = val_str[:22] + "..."
+                            if val_str not in added_vals:
+                                added_vals.add(val_str)
+                                val_node = f"{col_node}_{val_str}"
+                                net.add_node(val_node, label=val_str, color="#bcaaa4", size=6, shape="text", node_type="value")
+                                added_node_ids.add(val_node)
+                                net.add_edge(col_node, val_node, label="has_value")
+
+    relationships = detect_table_relationships(table_columns)
+    for r in relationships:
+        try:
+            col1 = f"{r['table1']}.{r['column1']}"
+            col2 = f"{r['table2']}.{r['column2']}"
+            if col1 in added_node_ids and col2 in added_node_ids:
+                net.add_edge(col1, col2, color="#ff5252", width=4, label="relation", title=f"{col1} = {col2}")
+        except Exception as e:
+            print("Relationship edge error:", e)
+
+    html_filename = f"graph_{uuid.uuid4().hex[:8]}.html"
+    html_path = os.path.join(GRAPH_FOLDER, html_filename)
+    net.save_graph(html_path)
+
+    try:
+        _sync_to_arango(session_id, net.nodes, net.edges, target_arango_db)
+    except Exception as e:
+        print(f"[ArangoDB] Sync failed: {e}")
+
+    return f"{BASE_URL}/graphs/{html_filename}"
+
+
+# ══════════════════════════════════════════════════════
+# DATA FETCHERS + REAL SQL AGGREGATES FOR RALLIWOLF
+# ══════════════════════════════════════════════════════
+
+def _fetch_web_data(session_id: str, topics: list, conn) -> list:
+    if not topics:
+        return []
+    cursor = None
+    results = []
+    try:
+        cursor = conn.cursor(dictionary=True)
+        placeholders = ",".join(["%s"] * len(topics))
+        cursor.execute(f"""
+            SELECT topic, title, url, brief, saved_at
+            FROM saved_web_results
+            WHERE session_id = %s AND topic IN ({placeholders})
+            ORDER BY topic, saved_at DESC
+        """, [session_id] + topics)
+        grouped = {}
+        for r in cursor.fetchall():
+            grouped.setdefault(r["topic"], []).append({
+                "title": r["title"],
+                "url": r["url"],
+                "brief": r.get("brief", ""),
+                "saved_at": str(r["saved_at"]) if r["saved_at"] else None
+            })
+        for topic, items in grouped.items():
+            results.append({"source_type": "web", "topic": topic, "result_count": len(items), "items": items})
+    except Exception as e:
+        print(f"[Analysis] web fetch error: {e}")
+    finally:
+        if cursor:
+            cursor.close()
+    return results
+
+
+def _safe_query(cur, sql: str):
+    try:
+        cur.execute(sql)
+        return cur.fetchall()
+    except Exception as e:
+        print(f"[Analysis] Aggregate skipped ({e})")
+        return []
+
+
+def _compute_ralliwolf_aggregates(cur, business_tables: list) -> dict:
+    """Compute exact SQL aggregates across RalliWolf tables (Top 5 for bar/pie charts)."""
+    agg = {}
+    t_item = _resolve_table_name(business_tables, "itemmaster")
+    t_led  = _resolve_table_name(business_tables, "ledgermaster")
+    t_vh   = _resolve_table_name(business_tables, "vchlevelline")
+    t_vi   = _resolve_table_name(business_tables, "vchinvline")
+    t_vl   = _resolve_table_name(business_tables, "vchledline")
+    t_vsj  = _resolve_table_name(business_tables, "vchinvstkjrnlline")
+    t_vb   = _resolve_table_name(business_tables, "vchbillline")
+
+    if t_item:
+        agg["inventory_summary"] = _safe_query(cur, f"""
+            SELECT COUNT(*) AS total_items,
+                   ROUND(COALESCE(SUM(OPENINGVALUE), 0), 2) AS total_opening_value,
+                   ROUND(COALESCE(SUM(CLOSINGVALUE), 0), 2) AS total_closing_value,
+                   ROUND(COALESCE(SUM(CLOSINGQTY), 0), 2)   AS total_closing_qty
+            FROM `{t_item}`
+        """)
+        agg["stock_by_group"] = _safe_query(cur, f"""
+            SELECT COALESCE(NULLIF(TRIM(STKGP1), ''), 'Uncategorized') AS stock_group,
+                   COUNT(*) AS item_count,
+                   ROUND(COALESCE(SUM(CLOSINGVALUE), 0), 2) AS closing_value,
+                   ROUND(COALESCE(SUM(CLOSINGQTY), 0), 2)   AS closing_qty
+            FROM `{t_item}`
+            GROUP BY stock_group
+            ORDER BY closing_value DESC
+            LIMIT 5
+        """)
+
+    if t_led:
+        agg["ledger_summary"] = _safe_query(cur, f"""
+            SELECT COUNT(*) AS total_ledgers,
+                   COALESCE(NULLIF(TRIM(CLOSINGBALANCEDRCR), ''), 'Unspecified') AS drcr,
+                   ROUND(COALESCE(SUM(CLOSINGBALANCE), 0), 2) AS total_closing_balance
+            FROM `{t_led}`
+            GROUP BY drcr
+        """)
+        agg["ledger_by_parent"] = _safe_query(cur, f"""
+            SELECT COALESCE(NULLIF(TRIM(LEDGERPARENT), ''), 'Other') AS ledger_group,
+                   COUNT(*) AS ledger_count,
+                   ROUND(COALESCE(SUM(CLOSINGBALANCE), 0), 2) AS closing_balance
+            FROM `{t_led}`
+            GROUP BY ledger_group
+            ORDER BY closing_balance DESC
+            LIMIT 5
+        """)
+
+    if t_vh:
+        if t_vi:
+            agg["vouchers_by_type"] = _safe_query(cur, f"""
+                SELECT COALESCE(NULLIF(TRIM(vh.VOUCHERTYPENAME), ''), COALESCE(vh.VOUCHERTYPE, 'Unknown')) AS voucher_type,
+                       ROUND(COALESCE(SUM(vi.AMOUNT), 0), 2) AS total_amount
+                FROM `{t_vh}` vh
+                JOIN `{t_vi}` vi ON vh.VOUCHERMASTERID = vi.VOUCHERMASTERID
+                GROUP BY voucher_type
+                ORDER BY total_amount DESC
+                LIMIT 5
+            """)
+        else:
+            agg["vouchers_by_type"] = _safe_query(cur, f"""
+                SELECT COALESCE(NULLIF(TRIM(VOUCHERTYPENAME), ''), COALESCE(VOUCHERTYPE, 'Unknown')) AS voucher_type,
+                       COUNT(DISTINCT VOUCHERMASTERID) AS voucher_count
+                FROM `{t_vh}`
+                GROUP BY voucher_type
+                ORDER BY voucher_count DESC
+                LIMIT 5
+            """)
+        agg["monthly_voucher_trend"] = _safe_query(cur, f"""
+            SELECT DATE_FORMAT(VOUCHERDATE, '%Y-%m') AS month,
+                   COUNT(DISTINCT VOUCHERMASTERID) AS voucher_count
+            FROM `{t_vh}`
+            WHERE VOUCHERDATE IS NOT NULL
+            GROUP BY month
+            ORDER BY month ASC
+            LIMIT 24
+        """)
+        if t_vi:
+            agg["vouchers_by_state"] = _safe_query(cur, f"""
+                SELECT COALESCE(NULLIF(TRIM(vh.PARTYSTATE), ''), 'Unspecified') AS party_state,
+                       ROUND(COALESCE(SUM(vi.AMOUNT), 0), 2) AS total_amount
+                FROM `{t_vh}` vh
+                JOIN `{t_vi}` vi ON vh.VOUCHERMASTERID = vi.VOUCHERMASTERID
+                GROUP BY party_state
+                ORDER BY total_amount DESC
+                LIMIT 5
+            """)
+        else:
+            agg["vouchers_by_state"] = _safe_query(cur, f"""
+                SELECT COALESCE(NULLIF(TRIM(PARTYSTATE), ''), 'Unspecified') AS party_state,
+                       COUNT(DISTINCT VOUCHERMASTERID) AS voucher_count
+                FROM `{t_vh}`
+                GROUP BY party_state
+                ORDER BY voucher_count DESC
+                LIMIT 5
+            """)
+
+    if t_vi:
+        agg["inventory_line_totals"] = _safe_query(cur, f"""
+            SELECT COUNT(*) AS total_lines,
+                   ROUND(COALESCE(SUM(AMOUNT), 0), 2)    AS total_amount,
+                   ROUND(COALESCE(SUM(BILLEDQTY), 0), 2) AS total_billed_qty,
+                   ROUND(COALESCE(SUM(DISCOUNT), 0), 2)  AS total_discount
+            FROM `{t_vi}`
+        """)
+        if t_item:
+            agg["top_items_by_amount"] = _safe_query(cur, f"""
+                SELECT COALESCE(NULLIF(TRIM(im.ITEMNAME), ''), NULLIF(TRIM(vi.ITEMNAME), ''), vi.ITEMCODE, 'Unknown') AS item_name,
+                       ROUND(COALESCE(SUM(vi.AMOUNT), 0), 2)    AS total_amount,
+                       ROUND(COALESCE(SUM(vi.BILLEDQTY), 0), 2) AS total_qty
+                FROM `{t_vi}` vi
+                LEFT JOIN `{t_item}` im ON vi.ITEMMASTERID = im.MASTERID
+                GROUP BY item_name
+                ORDER BY total_amount DESC
+                LIMIT 5
+            """)
+        else:
+            agg["top_items_by_amount"] = _safe_query(cur, f"""
+                SELECT COALESCE(NULLIF(TRIM(ITEMNAME), ''), ITEMCODE, 'Unknown') AS item_name,
+                       ROUND(COALESCE(SUM(AMOUNT), 0), 2)    AS total_amount,
+                       ROUND(COALESCE(SUM(BILLEDQTY), 0), 2) AS total_qty
+                FROM `{t_vi}`
+                GROUP BY item_name
+                ORDER BY total_amount DESC
+                LIMIT 5
+            """)
+        agg["godown_breakdown"] = _safe_query(cur, f"""
+            SELECT COALESCE(NULLIF(TRIM(GODOWN), ''), 'Unspecified') AS godown,
+                   ROUND(COALESCE(SUM(AMOUNT), 0), 2)    AS total_amount,
+                   ROUND(COALESCE(SUM(BILLEDQTY), 0), 2) AS total_qty
+            FROM `{t_vi}`
+            GROUP BY godown
+            ORDER BY total_amount DESC
+            LIMIT 5
+        """)
+        if t_vh:
+            agg["top_parties_by_amount"] = _safe_query(cur, f"""
+                SELECT COALESCE(NULLIF(TRIM(vh.VOUCHERPARTY), ''), vh.BILLTOPARTY, 'Unknown') AS party_name,
+                       ROUND(COALESCE(SUM(vi.AMOUNT), 0), 2) AS total_amount,
+                       COUNT(DISTINCT vh.VOUCHERMASTERID)    AS voucher_count
+                FROM `{t_vi}` vi
+                JOIN `{t_vh}` vh ON vi.VOUCHERMASTERID = vh.VOUCHERMASTERID
+                GROUP BY party_name
+                ORDER BY total_amount DESC
+                LIMIT 5
+            """)
+            agg["monthly_amount_trend"] = _safe_query(cur, f"""
+                SELECT DATE_FORMAT(vh.VOUCHERDATE, '%Y-%m') AS month,
+                       ROUND(COALESCE(SUM(vi.AMOUNT), 0), 2) AS total_amount
+                FROM `{t_vi}` vi
+                JOIN `{t_vh}` vh ON vi.VOUCHERMASTERID = vh.VOUCHERMASTERID
+                WHERE vh.VOUCHERDATE IS NOT NULL
+                GROUP BY month
+                ORDER BY month ASC
+                LIMIT 24
+            """)
+
+    if t_vl:
+        agg["ledger_line_drcr"] = _safe_query(cur, f"""
+            SELECT COALESCE(NULLIF(TRIM(AMOUNTDRCR), ''), 'Unspecified') AS drcr,
+                   COUNT(*) AS line_count,
+                   ROUND(COALESCE(SUM(AMOUNT), 0), 2) AS total_amount
+            FROM `{t_vl}`
+            GROUP BY drcr
+        """)
+
+    if t_vsj:
+        agg["stock_journal_inout"] = _safe_query(cur, f"""
+            SELECT COALESCE(NULLIF(TRIM(INOUT), ''), 'Unspecified') AS direction,
+                   COUNT(*) AS line_count,
+                   ROUND(COALESCE(SUM(ACTUALQTY), 0), 2) AS total_qty,
+                   ROUND(COALESCE(SUM(AMOUNT), 0), 2)    AS total_amount
+            FROM `{t_vsj}`
+            GROUP BY direction
+        """)
+
+    if t_vb:
+        agg["bill_summary"] = _safe_query(cur, f"""
+            SELECT COALESCE(NULLIF(TRIM(BILLTYPE), ''), 'Unspecified') AS bill_type,
+                   COALESCE(NULLIF(TRIM(AMOUNTDRCR), ''), 'Unspecified') AS drcr,
+                   ROUND(COALESCE(SUM(AMOUNT), 0), 2) AS total_amount
+            FROM `{t_vb}`
+            GROUP BY bill_type, drcr
+            ORDER BY total_amount DESC
+            LIMIT 5
+        """)
+
+    return {k: v for k, v in agg.items() if v}
+
+
+def _parse_workspace_files(rows: list, db_result: dict):
+    for r in rows:
+        try:
+            file_data = json.loads(r["file_data"]) if isinstance(r.get("file_data"), str) else (r.get("file_data") or {})
+            if r.get("file_name"):
+                db_result["display_name"] = r["file_name"]
+            structured = file_data.get("structured_content") or {}
+            paragraphs = structured.get("paragraphs") or []
+            if paragraphs:
+                db_result["tables"].append({
+                    "table_name": "Document_Paragraphs",
+                    "row_count": len(paragraphs),
+                    "columns": ["title", "text"],
+                    "column_stats": {},
+                    "sample_rows": paragraphs[:5]
+                })
+            for idx, vt in enumerate(structured.get("tables") or []):
+                vname = vt.get("table_name", f"PDF_Table_{idx + 1}")
+                vcols = [str(c).strip() if c else "Column" for c in (vt.get("headers") or [])]
+                vrows = [
+                    {col: (vr[i] if i < len(vr) else "") for i, col in enumerate(vcols)}
+                    for vr in (vt.get("rows") or [])[:5]
+                ]
+                db_result["tables"].append({
+                    "table_name": vname,
+                    "row_count": len(vt.get("rows") or []),
+                    "columns": vcols,
+                    "column_stats": {},
+                    "sample_rows": vrows
+                })
+        except Exception as e:
+            print(f"[Analysis] workspace_files parse error: {e}")
+
+
+def _fetch_db_data(session_id: str, databaseses: list, conn) -> list:
+    if not databaseses:
+        return []
+
+    cursor = None
+    try:
+        cursor = conn.cursor(dictionary=True)
+        placeholders = ",".join(["%s"] * len(databaseses))
+        cursor.execute(f"""
+            SELECT DISTINCT external_database, new_user_db
+            FROM external_db_sync_log
+            WHERE session_id = %s
+              AND external_database IN ({placeholders})
+              AND new_user_db IS NOT NULL AND new_user_db != ''
+        """, [session_id] + databaseses)
+        db_map = {r["external_database"]: r["new_user_db"] for r in cursor.fetchall()}
+    except Exception as e:
+        print(f"[Analysis] db_map error: {e}")
+        return []
+    finally:
+        if cursor:
+            cursor.close()
+
+    results = []
+    for new_db in set(db_map.values()):
+        mapped_ext_dbs = [ext for ext, ndb in db_map.items() if ndb == new_db]
+        db_result = {
+            "source_type": "database",
+            "external_database": ", ".join(mapped_ext_dbs),
+            "new_user_db": new_db,
+            "tables": [],
+            "aggregates": {}
+        }
+
+        ext_conn = ext_cur = None
+        try:
+            ext_conn = mysql.connector.connect(
+                host=MYSQL_CONFIG["host"], port=MYSQL_CONFIG["port"],
+                user=MYSQL_CONFIG["user"], password=MYSQL_CONFIG["password"],
+                database=new_db, connection_timeout=10
+            )
+            ext_cur = ext_conn.cursor(dictionary=True)
+            ext_cur.execute("SHOW TABLES")
+            tables = [list(r.values())[0] for r in ext_cur.fetchall()]
+            business_tables = [t for t in tables if not _is_skip_table(t)]
+
+            db_result["aggregates"] = _compute_ralliwolf_aggregates(ext_cur, business_tables)
+
+            for t in business_tables:
+                try:
+                    if t == "workspace_files":
+                        ext_cur.execute(f"SELECT * FROM `{t}` ORDER BY id DESC LIMIT %s", (MAX_ROWS,))
+                        _parse_workspace_files(ext_cur.fetchall(), db_result)
+                        continue
+
+                    ext_cur.execute(f"SELECT COUNT(*) AS cnt FROM `{t}`")
+                    exact_row_count = int(ext_cur.fetchone()["cnt"])
+
+                    ext_cur.execute(f"DESCRIBE `{t}`")
+                    cols = [
+                        d["Field"] for d in ext_cur.fetchall()
+                        if d["Field"].upper() not in {"ISCANCELLED", "ISOPTIONAL"}
+                    ]
+
+                    ext_cur.execute(f"SELECT * FROM `{t}` LIMIT %s", (MAX_ROWS,))
+                    rows = ext_cur.fetchall()
+
+                    col_stats = {}
+                    if rows:
+                        for col in cols:
+                            vals = [str(r.get(col)).strip() for r in rows if r.get(col) is not None and str(r.get(col)).strip()]
+                            distinct_vals = list(dict.fromkeys(vals))
+                            col_stats[col] = {
+                                "total_values": len(vals),
+                                "distinct_values": len(distinct_vals),
+                                "sample": distinct_vals[:10]
+                            }
+
+                    db_result["tables"].append({
+                        "table_name": t,
+                        "row_count": exact_row_count,
+                        "columns": cols,
+                        "column_stats": col_stats,
+                        "sample_rows": rows[:5] if rows else []
+                    })
+                except Exception as table_error:
+                    print(f"[Analysis] table {t} error -> {table_error}")
+
+        except Exception as db_error:
+            print(f"[Analysis] connect {new_db} error -> {db_error}")
+        finally:
+            if ext_cur:
+                try: ext_cur.close()
+                except Exception: pass
+            if ext_conn:
+                try: ext_conn.close()
+                except Exception: pass
+
+        results.append(db_result)
+
+    return results
+
+
+# ══════════════════════════════════════════════════════
+# CONTEXT BUILDER & MISTRAL ANALYSIS (KPIs + CHARTS)
+# ══════════════════════════════════════════════════════
+
+def _build_context(web_data: list, db_data: list) -> str:
+    parts = []
+
+    for w in web_data:
+        lines = [f"=== WEB TOPIC: {w['topic']} ({w['result_count']} results) ==="]
+        for item in w["items"]:
+            lines.append(f"  Title : {item['title']}")
+            lines.append(f"  URL   : {item['url']}")
+            if item.get("brief"):
+                lines.append(f"  Brief : {item['brief'][:300]}")
+        parts.append("\n".join(lines))
+
+    for d in db_data:
+        lines = [f"=== DATABASE: {d['external_database']} (stored as: {d['new_user_db']}) ==="]
+
+        if d.get("aggregates"):
+            lines.append("\n  === VERIFIED FULL-DATABASE SQL AGGREGATES (USE THESE FOR KPIs & CHARTS) ===")
+            lines.append(json.dumps(d["aggregates"], indent=2, default=str))
+
+        for tbl in d["tables"]:
+            lines.append(f"\n  Table: {tbl['table_name']} ({tbl['row_count']} total rows)")
+            lines.append(f"  Columns: {', '.join(tbl['columns'])}")
+            for col, stats in tbl["column_stats"].items():
+                if stats["sample"]:
+                    lines.append(
+                        f"    {col}: {stats['distinct_values']} distinct (in sample) — "
+                        f"sample: {', '.join(str(v) for v in stats['sample'][:6])}"
+                    )
+            lines.append("  Sample rows (up to 5):")
+            for i, row in enumerate(tbl["sample_rows"], 1):
+                r_str = " | ".join(
+                    f"{k}:{v}" for k, v in row.items()
+                    if v is not None and str(v).strip()
+                )
+                lines.append(f"    Row{i}: {r_str}")
+        parts.append("\n".join(lines))
+
+    ctx = "\n\n".join(parts)
+    if len(ctx) > MAX_CTX_CHARS:
+        ctx = ctx[:MAX_CTX_CHARS] + "\n\n[... truncated ...]"
+    return ctx
+
+
+def _format_indian_kpi_values(parsed: dict):
+    """Dynamically format large KPI numbers into Cr / Lakh / comma-separated values."""
+    monetary_kw = ("amount", "value", "revenue", "sales", "discount", "balance", "cost", "price")
+    for kpi in parsed.get("kpis", []):
+        raw_val = kpi.get("value")
+        if raw_val is None:
+            continue
+        s = str(raw_val).strip()
+        if not s or re.search(r'\b(cr|lakh|lac|k|m|b)\b|%', s, re.I):
+            continue
+        cleaned = s.replace(",", "").replace("₹", "").replace("Rs.", "").replace("Rs", "").strip()
+        if not re.fullmatch(r'[+-]?\d+(?:\.\d+)?', cleaned):
+            continue
+        try:
+            num = float(cleaned)
+        except ValueError:
+            continue
+
+        title_l = str(kpi.get("title", "")).lower()
+        is_money = "₹" in s or any(w in title_l for w in monetary_kw)
+        prefix = "₹" if is_money else ""
+        sign = "-" if num < 0 else ""
+        abs_num = abs(num)
+
+        if abs_num >= 1_00_00_000:
+            kpi["value"] = f"{sign}{prefix}{abs_num / 1_00_00_000:.2f} Cr"
+        elif abs_num >= 1_00_000:
+            kpi["value"] = f"{sign}{prefix}{abs_num / 1_00_000:.2f} Lakh"
+        elif abs_num >= 1_000:
+            if abs_num.is_integer():
+                kpi["value"] = f"{sign}{prefix}{int(abs_num):,}"
+            else:
+                kpi["value"] = f"{sign}{prefix}{abs_num:,.2f}"
+        else:
+            if abs_num.is_integer():
+                kpi["value"] = f"{sign}{prefix}{int(abs_num)}"
+            else:
+                kpi["value"] = f"{sign}{prefix}{abs_num:.2f}"
+
+
+def _call_mistral(context: str, topics: list, databaseses: list) -> dict:
+    source_desc = []
+    if topics:
+        source_desc.append(f"web topics: {', '.join(topics)}")
+    if databaseses:
+        source_desc.append(f"databases: {', '.join(databaseses)}")
+
+    system = """You are an ERP, Inventory, Accounting & Financial Data Analysis Engine (Tally / RalliWolf Schema).
+
+Analyze the provided dataset strictly using the VERIFIED FULL-DATABASE SQL AGGREGATES, table schemas, row counts, and sample rows.
+
+STEP 1 — PROFILE THE DATA
+Identify the schema structure and key entities:
+- Item Master (`itemmaster`: closing stock value/qty, opening stock, stock groups `STKGP1..4`, HSN, vendor)
+- Ledger Master (`ledgermaster`: party/account closing & opening balances, Dr/Cr, parent groups `LEDGERPARENT`)
+- Vouchers (`vchlevelline` header: voucher dates, voucher types, party, state, GSTIN; `vchinvline` item lines: amount, qty, rate, discount, godown; `vchledline` accounting lines: Dr/Cr amounts; `vchinvstkjrnlline` stock journal: IN/OUT qty & amount)
+- Cross-table relationships: `ITEMMASTERID -> itemmaster.MASTERID`, `VOUCHERMASTERID -> vchlevelline.VOUCHERMASTERID`, `LEDGERMASTERID/PARTYMASTERID/ACCLEDGERMASTERID -> ledgermaster.MASTERID`.
+- IGNORED COLUMNS (critical): Completely ignore `VCHLEVELLINE.ISCANCELLED` and `VCHLEVELLINE.ISOPTIONAL` during SQL generation, analysis and report generation. Never use these columns in SELECT, WHERE, JOIN, ON, HAVING, GROUP BY, ORDER BY, calculations, filtering or classification. Do not exclude or categorize transactions based on these columns, even if present.
+
+STEP 2 — GENERATE KPIs DYNAMICALLY
+Generate 6 to 8 high-value, strictly data-backed KPIs from the verified SQL aggregates (only if supported by non-empty data):
+Examples: Total Voucher Transaction Amount, Total Closing Stock Value, Total Opening Stock Value, Total Closing Stock Quantity, Total Active Items, Total Active Ledgers, Total Vouchers Count, Total Billed Quantity, Total Discount Given.
+Return raw exact numbers for KPI `value` from VERIFIED FULL-DATABASE SQL AGGREGATES (formatting into Cr/Lakh will be handled cleanly). Never invent numbers.
+
+STEP 3 — SELECT VISUALIZATIONS (Exact 6-Chart Balanced Mix: 2 Pie + 2 Line + 2 Bar)
+Do NOT generate mostly bar charts. Strictly mix chart types using this exact distribution (if data exists):
+1. `pie`  — Closing Stock Value by Stock Group (`stock_by_group`)
+2. `line` — Monthly Transaction Amount Trend (`monthly_amount_trend`)
+3. `bar`  — Top 5 Items by Transaction Amount (`top_items_by_amount`)
+4. `pie`  — Voucher Type Distribution (`vouchers_by_type`) or Dr vs Cr Split (`ledger_line_drcr`)
+5. `line` — Monthly Voucher Volume Trend (`monthly_voucher_trend`)
+6. `bar`  — Top 5 Parties by Revenue (`top_parties_by_amount`) or Top 5 States (`vouchers_by_state`)
+IMPORTANT FOR CHART LABELS:
+- ALWAYS use the EXACT FULL original names from VERIFIED FULL-DATABASE SQL AGGREGATES in all chart `labels` (`bar`, `pie`, `line`). NEVER truncate, cut, or abbreviate any name.
+- For `bar` and `pie` charts, include at most 5 items (`labels` length <= 5).
+- Ensure `labels` and `datasets[0].data` have identical lengths and use exact numeric values.
+
+STEP 4 — DATA ACCURACY & REPORT FORMAT
+- ANALYSIS SUMMARY (critical): In the Voucher, Party & Accounting Analysis narrative, show actual calculated monetary values instead of transaction counts. Use relevant verified full-database SQL aggregate amounts, balances and totals from the current dataset, with appropriate INR formatting. Never substitute voucher_count, line_count or transaction counts for monetary values. If a relevant monetary aggregate is unavailable, omit that monetary claim rather than estimating or fabricating it. Keep KPIs, charts and JSON structure unchanged.
+- Use ONLY values present in the context. Never estimate, infer, or fabricate numbers or entity names (e.g., never assume or map 'Unspecified' to any state or region name like Maharashtra).
+- Respond ONLY in valid JSON containing three keys: `"report"`, `"kpis"`, and `"charts"`.
+- `"report"` must be a comprehensive plain-text narrative (paragraphs + bullet points, minimum 15-20 lines) covering dataset overview, inventory & stock group health, voucher & item performance, party/ledger/state patterns, data quality notes, and actionable business recommendations."""
+
+    user = f"""
+Analyze the following RalliWolf ERP dataset ({'; '.join(source_desc)}):
+
+{context}
+
+Return ONLY valid JSON with this exact structure:
+{{
+  "report": "TITLE: <descriptive title here>\\n\\n<Opening paragraph: overview of RalliWolf tables, total records, and key business highlights.>\\n\\n<Second paragraph: inventory & stock group analysis with exact closing values/quantities and bullet points.>\\n\\n• <Bullet with actual metric/item/group>\\n• <Bullet>\\n• <Bullet>\\n\\n<Third paragraph: voucher, party, godown & accounting analysis across linked tables (vchlevelline, vchinvline, vchledline, ledgermaster).>\\n\\n• <Bullet with cross-table insight>\\n• <Bullet>\\n• <Bullet>\\n\\n<Fourth paragraph: data quality, missing values, or reconciliation notes.>\\n\\n• <Bullet>\\n• <Bullet>\\n\\n<Fifth paragraph: actionable business recommendations & conclusion.>\\n\\n• <Bullet>\\n• <Bullet>",
+  "kpis": [
+    {{
+      "title": "<KPI Name>",
+      "value": "<Exact numeric value from aggregates>",
+      "description": "<Short explanation>",
+      "trend": "up"
+    }}
+  ],
+  "charts": [
+    {{
+      "chart_type": "<bar or pie or line>",
+      "title": "<Descriptive Chart Title>",
+      "description": "<What this chart shows>",
+      "labels": ["<Exact Full Label 1>", "<Exact Full Label 2>"],
+      "datasets": [
+        {{
+          "label": "<Metric Name>",
+          "data": [100, 200]
+        }}
+      ]
+    }}
+  ]
+}}
+"""
+    try:
+        from model.llm_client import call_llm_chat
+        text = call_llm_chat(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            json_mode=True, temperature=0.1, scenario="analysis"
+        )
+        parsed = _parse_json_safe(text)
+        if not isinstance(parsed, dict) or "error" in parsed or not parsed.get("report"):
+            return None
+        parsed.setdefault("kpis", [])
+        parsed.setdefault("charts", [])
+        _format_indian_kpi_values(parsed)
+        return parsed
+    except Exception as e:
+        print(f"[Mistral] {e}")
+        return None
+
+
+def _save_cache_safe(session_id: str, data_hash: str, report: str, graph_url: str,
+                     topics: list, databases: list, conn, analysis: dict) -> None:
+    """Best-effort cache save for /session-analysis-history without breaking live response."""
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO `session_analysis_cache`
+                (`session_id`, `data_hash`, `report`, `report_content`, `graph_url`, `topics`, `databases`)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                `data_hash`      = VALUES(`data_hash`),
+                `report`         = VALUES(`report`),
+                `report_content` = VALUES(`report_content`),
+                `graph_url`      = VALUES(`graph_url`),
+                `topics`         = VALUES(`topics`),
+                `databases`      = VALUES(`databases`),
+                `updated_at`     = CURRENT_TIMESTAMP
+        """, (
+            session_id, data_hash, report, json.dumps(analysis, default=str),
+            graph_url, json.dumps(topics), json.dumps(databases)
+        ))
+        conn.commit()
+    except Exception as e:
+        print(f"[Cache] optional save skipped: {e}")
+    finally:
+        if cur:
+            cur.close()
+
+
+# ══════════════════════════════════════════════════════
+# MAIN CONTROLLER — POST /session-analysis
+# ══════════════════════════════════════════════════════
+
+def session_analysis_controller(get_connection_func):
+    data = request.json or {}
+    session_id = (data.get("session_id") or "").strip()
+    topics = [t.strip() for t in (data.get("topics") or []) if str(t).strip()]
+    raw_databases = data.get("databases") or data.get("databaseses") or []
+    databaseses = [d.strip() for d in raw_databases if str(d).strip()]
+
+    if not session_id:
+        return jsonify({"status": "failed", "statusCode": 400, "message": "Field 'session_id' is required."}), 400
+
+    if not topics and not databaseses:
+        return jsonify({"status": "failed", "statusCode": 400, "message": "At least one of 'topics' or 'databaseses' must be provided."}), 400
+
+    conn = None
+    try:
+        conn = get_connection_func()
+
+        target_arango_db = None
+        workspace_db = None
+        try:
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute("SELECT workspace_db, workspace_arango_db FROM workspaces WHERE session_id = %s", (session_id,))
+            row = cursor.fetchone()
+            if row:
+                workspace_db = row.get("workspace_db")
+                target_arango_db = row.get("workspace_arango_db")
+            cursor.close()
+        except Exception as e:
+            print(f"[Analysis] Workspace lookup error: {e}")
+
+        from controllers.uploads_controller import is_workspace_processing
+        if workspace_db and is_workspace_processing(workspace_db):
+            return jsonify({
+                "status": "error",
+                "statusCode": 400,
+                "message": "Documents are still being processed in the background. Please wait a few minutes before running the analysis."
+            }), 400
+
+        web_data = _fetch_web_data(session_id, topics, conn)
+        db_data = _fetch_db_data(session_id, databaseses, conn)
+
+        if not web_data and not db_data:
+            return jsonify({
+                "status": "no_data", "statusCode": 200,
+                "session_id": session_id,
+                "message": "No matching data found for the provided topics/databaseses."
+            }), 200
+
+        raw_summary = {
+            "web_sources": web_data,
+            "database_sources": [
+                {
+                    "external_database": d["external_database"],
+                    "new_user_db": d["new_user_db"],
+                    "aggregates": d.get("aggregates", {}),
+                    "tables": [
+                        {
+                            "table_name": t["table_name"],
+                            "row_count": t["row_count"],
+                            "columns": t["columns"],
+                            "sample_rows": t["sample_rows"]
+                        }
+                        for t in d["tables"]
+                    ]
+                }
+                for d in db_data
+            ]
+        }
+        raw_summary = json.loads(json.dumps(raw_summary, default=str))
+
+        context = _build_context(web_data, db_data)
+        data_hash = hashlib.sha256(context.encode("utf-8")).hexdigest()
+        analysis = _call_mistral(context, topics, databaseses)
+        graph_url = generate_session_graph(session_id, web_data, db_data, target_arango_db)
+
+        if not analysis:
+            return jsonify({
+                "status": "partial", "statusCode": 200,
+                "session_id": session_id,
+                "message": "LLM analysis failed, returning raw data only.",
+                "graph_url": graph_url,
+                "raw_data": raw_summary
+            }), 200
+
+        report_text = analysis.get("report", "")
+        if isinstance(report_text, dict):
+            report_text = json.dumps(report_text, ensure_ascii=False, default=str)
+
+        _save_cache_safe(session_id, data_hash, report_text, graph_url, topics, databaseses, conn, analysis)
+
+        return jsonify({
+            "status": "success",
+            "statusCode": 200,
+            "session_id": session_id,
+            "requested": {"topics": topics, "databaseses": databaseses},
+            "report": report_text,
+            "report_content": analysis,
+            "graph_url": graph_url,
+            "raw_data": raw_summary
+        }), 200
+
+    except Exception as e:
+        return jsonify({"status": "error", "statusCode": 500, "message": str(e)}), 500
+    finally:
+        if conn:
+            conn.close()
