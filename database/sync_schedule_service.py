@@ -843,7 +843,88 @@ def _record_snapshots(schedule_id, log_id, user_id, session_id, connection_id, w
         print(f"[SyncScheduler] Failed saving snapshots: {snap_err}")
 
 
-def _auto_regenerate_session_analysis(session_id: str, workspace_db: str) -> dict:
+def _sync_default_chat_history_summary(conn, session_id: str, user_id: int | None, report: str) -> None:
+    """
+    Update (or create) the `default_DD_MM_YYYY` summary entry in `session_chat_history`
+    so the dashboard summary and latest default date stay current after scheduled syncs.
+    """
+    if not report or not user_id:
+        return
+    from controllers.session_chat_history_controller import _ensure_table
+
+    default_name = f"default_{datetime.now().strftime('%d_%m_%Y')}"
+    default_follow_ups = json.dumps([
+        "What are the key takeaways?",
+        "Can we dive deeper into the anomalies?",
+        "What actions should we take next?",
+    ])
+    empty_viz = json.dumps([])
+
+    cur = conn.cursor(dictionary=True)
+    try:
+        _ensure_table(cur)
+        cur.execute(
+            """
+            SELECT visit_number
+            FROM session_chat_history
+            WHERE session_id = %s AND user_id = %s AND LEFT(question, 8) = 'default_'
+            ORDER BY visit_number DESC, turn_index ASC
+            LIMIT 1
+            """,
+            (session_id, int(user_id)),
+        )
+        existing = cur.fetchone()
+
+        if existing:
+            visit_number = int(existing["visit_number"])
+            cur.execute(
+                """
+                UPDATE session_chat_history
+                SET question=%s, answer=%s, follow_up_questions=%s, visualizations=%s, mode='answer'
+                WHERE session_id=%s AND user_id=%s AND visit_number=%s AND turn_index=0
+                """,
+                (default_name, report, default_follow_ups, empty_viz, session_id, int(user_id), visit_number),
+            )
+            if cur.rowcount == 0:
+                cur.execute(
+                    """
+                    INSERT INTO session_chat_history
+                        (session_id, user_id, turn_index, visit_number, question, answer,
+                         follow_up_questions, visualizations, intent, mode)
+                    VALUES (%s, %s, 0, %s, %s, %s, %s, %s, NULL, 'answer')
+                    """,
+                    (session_id, int(user_id), visit_number, default_name, report, default_follow_ups, empty_viz),
+                )
+        else:
+            cur.execute(
+                """
+                SELECT COALESCE(MAX(visit_number), 0) AS max_v
+                FROM session_chat_history
+                WHERE session_id = %s AND user_id = %s
+                """,
+                (session_id, int(user_id)),
+            )
+            max_row = cur.fetchone()
+            visit_number = (int(max_row["max_v"]) + 1) if max_row else 1
+            cur.execute(
+                """
+                INSERT INTO session_chat_history
+                    (session_id, user_id, turn_index, visit_number, question, answer,
+                     follow_up_questions, visualizations, intent, mode)
+                VALUES (%s, %s, 0, %s, %s, %s, %s, %s, NULL, 'answer')
+                """,
+                (session_id, int(user_id), visit_number, default_name, report, default_follow_ups, empty_viz),
+            )
+
+        conn.commit()
+        print(f"[Process] Updated default chat summary '{default_name}' for session={session_id}, user_id={user_id}")
+    except Exception as chat_err:
+        print(f"[Process] Default chat summary update skipped ({session_id}): {chat_err}")
+    finally:
+        cur.close()
+
+
+def _auto_regenerate_session_analysis(session_id: str, workspace_db: str, user_id: int | None = None) -> dict:
     """
     Automatically run the Process step (regenerate Analysis Summary + Charts
     and save to `session_analysis_cache`) after data/schema changes.
@@ -943,6 +1024,7 @@ def _auto_regenerate_session_analysis(session_id: str, workspace_db: str) -> dic
             report = str(report)
 
         _save_cache(session_id, data_hash, report, graph_url, topics, databases, conn)
+        _sync_default_chat_history_summary(conn, session_id, user_id, report)
         print(f"[Process] Regenerated summary & charts for session={session_id} (graph_url={graph_url})")
         return {"status": "success", "graph_url": graph_url, "databases": databases, "topics": topics}
     finally:
@@ -1167,7 +1249,7 @@ def run_workspace_sync_job(schedule_id: int) -> dict:
                 step4_proc_start = datetime.now()
                 try:
                     print("[Step 4/4] Regenerating Analysis Summary & Charts (session_analysis_cache)...")
-                    proc_res = _auto_regenerate_session_analysis(session_id, workspace_db)
+                    proc_res = _auto_regenerate_session_analysis(session_id, workspace_db, user_id=user_id)
                     proc_status = proc_res.get("status", "success")
                     print(f"[Step 4/4] Analysis Summary & Charts finished (status={proc_status})")
                     steps_log.append(_make_step_entry(
