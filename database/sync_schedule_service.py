@@ -1075,6 +1075,52 @@ def _auto_regenerate_session_analysis(session_id: str, workspace_db: str, user_i
         if not topics and not databases:
             return {"status": "skipped", "reason": "No topics or databases found for session"}
 
+        # Prefer the workspace's dynamic session_analysis_controller_code so charts & KPIs (report_content) are generated
+        if workspace_id is not None:
+            try:
+                import sys
+                from controllers.session_analysis_controller import session_analysis_controller
+
+                app_mod = sys.modules.get("app") or sys.modules.get("__main__")
+                if app_mod and hasattr(app_mod, "execute_dynamic_controller") and hasattr(app_mod, "app"):
+                    flask_app = app_mod.app
+                    exec_dyn = app_mod.execute_dynamic_controller
+                    get_conn_fn = getattr(app_mod, "get_db_connection", _pymysql_conn)
+
+                    payload = {
+                        "session_id": session_id,
+                        "topics": topics,
+                        "databases": databases,
+                        "workspace_id": workspace_id,
+                    }
+                    with flask_app.test_request_context("/session-analysis", method="POST", json=payload):
+                        dyn_res = exec_dyn(
+                            workspace_id,
+                            "session_analysis_controller_code",
+                            session_analysis_controller,
+                            get_conn_fn,
+                        )
+                    resp_obj = dyn_res[0] if isinstance(dyn_res, tuple) else dyn_res
+                    resp_json = resp_obj.get_json(silent=True) if hasattr(resp_obj, "get_json") else None
+                    if isinstance(resp_json, dict) and resp_json.get("status") == "success":
+                        answer_payload = resp_json.get("report_content") or resp_json.get("report") or ""
+                        if isinstance(answer_payload, dict):
+                            answer_payload = json.dumps(answer_payload, ensure_ascii=False, default=str)
+                        elif not isinstance(answer_payload, str):
+                            answer_payload = str(answer_payload)
+                        if answer_payload:
+                            _sync_default_chat_history_summary(conn, session_id, user_id, answer_payload)
+                        print(f"[Process] Regenerated dynamic summary & charts for session={session_id}")
+                        return {
+                            "status": "success",
+                            "graph_url": resp_json.get("graph_url"),
+                            "databases": databases,
+                            "topics": topics,
+                            "dynamic": True,
+                        }
+            except Exception as dyn_err:
+                print(f"[Process] Dynamic session_analysis failed, falling back to static ({session_id}): {dyn_err}")
+
         web_data = _fetch_web_data(session_id, topics, conn)
         db_data = _fetch_db_data(session_id, databases, conn)
         if not web_data and not any(len(d.get("tables", [])) > 0 for d in db_data):
