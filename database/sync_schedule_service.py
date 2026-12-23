@@ -1027,7 +1027,7 @@ def _auto_regenerate_session_analysis(session_id: str, workspace_db: str, user_i
         cur = conn.cursor(dictionary=True)
         try:
             cur.execute(
-                "SELECT topics, databases FROM session_analysis_cache WHERE session_id = %s LIMIT 1",
+                "SELECT `topics`, `databases` FROM `session_analysis_cache` WHERE `session_id` = %s LIMIT 1",
                 (session_id,),
             )
             cache_row = cur.fetchone()
