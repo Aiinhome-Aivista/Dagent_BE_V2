@@ -452,6 +452,14 @@ def _normalize_cell_for_diff(val):
     return str(val)
 
 
+def _row_to_key_tuple(row) -> tuple:
+    return tuple(_normalize_cell_for_diff(v) for v in row)
+
+
+def _key_tuple_to_dict(key_tuple: tuple, cols: list[str]) -> dict:
+    return {cols[i]: key_tuple[i] for i in range(min(len(cols), len(key_tuple)))}
+
+
 def _row_to_key_and_dict(row, cols: list[str]) -> tuple[str, dict]:
     norm_vals = [_normalize_cell_for_diff(v) for v in row]
     key = json.dumps(norm_vals, ensure_ascii=False)
@@ -673,17 +681,12 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
                 source_col_str = get_quoted_columns(col_list, db_type)
                 target_col_str = get_target_quoted_columns(col_list)
 
+                print(f"[Step 3/4] Checking table '{target_table}'...", flush=True)
                 source_cursor.execute(f"SELECT {source_col_str} FROM {get_source_table_select_name(table_name, db_type)}")
                 source_rows = source_cursor.fetchall()
                 total_existing_rows += len(source_rows)
 
-                source_keys = []
-                source_dict_by_key = {}
-                for r in source_rows:
-                    k, d = _row_to_key_and_dict(r, col_list)
-                    source_keys.append(k)
-                    if k not in source_dict_by_key:
-                        source_dict_by_key[k] = d
+                source_keys = [_row_to_key_tuple(r) for r in source_rows]
 
                 if target_table not in existing_target_tables:
                     create_sql = _build_create_table_sql(source_cursor, table_name, target_table, db_type, active_schema)
@@ -695,7 +698,7 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
                     total_added += len(source_rows)
                     tables_updated.append(target_table)
 
-                    after_sample = [source_dict_by_key[k] for k in source_keys[:25]]
+                    after_sample = [_key_tuple_to_dict(k, col_list) for k in source_keys[:25]]
                     snapshots.append({
                         "table_name": target_table,
                         "change_type": "NEW_TABLE",
@@ -712,6 +715,7 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
                         (user_id, workspace_db, username, external_db["database"], target_table,
                          "NEW_TABLE", len(source_rows), session_id, 0.0, 0.0, len(source_rows), len(col_list)),
                     )
+                    print(f"[Step 3/4] Table '{target_table}' NEW_TABLE (+{len(source_rows)} rows)", flush=True)
                     continue
 
                 # Table exists — inspect columns & rows for incremental / update / schema diff
@@ -723,13 +727,7 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
                 target_cursor.execute(f"SELECT {target_col_select} FROM `{target_table}`")
                 target_rows = target_cursor.fetchall()
 
-                target_keys = []
-                target_dict_by_key = {}
-                for r in target_rows:
-                    k, d = _row_to_key_and_dict(r, target_cols)
-                    target_keys.append(k)
-                    if k not in target_dict_by_key:
-                        target_dict_by_key[k] = d
+                target_keys = [_row_to_key_tuple(r) for r in target_rows]
 
                 source_counter = Counter(source_keys)
                 target_counter = Counter(target_keys)
@@ -737,6 +735,7 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
                 added_keys = list((source_counter - target_counter).elements())
 
                 if not schema_changed and not removed_keys and not added_keys:
+                    print(f"[Step 3/4] Table '{target_table}' up to date ({len(source_rows)} rows)", flush=True)
                     continue
 
                 rows_updated = min(len(removed_keys), len(added_keys))
@@ -751,8 +750,8 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
                 tables_updated.append(target_table)
 
                 change_type = "SCHEMA_CHANGE" if schema_changed else "DATA_UPDATE"
-                before_sample = [target_dict_by_key[k] for k in removed_keys[:25] if k in target_dict_by_key]
-                after_sample = [source_dict_by_key[k] for k in added_keys[:25] if k in source_dict_by_key]
+                before_sample = [_key_tuple_to_dict(k, target_cols) for k in removed_keys[:25]]
+                after_sample = [_key_tuple_to_dict(k, col_list) for k in added_keys[:25]]
 
                 if schema_changed:
                     target_cursor.execute(f"DROP TABLE IF EXISTS `{target_table}`")
@@ -779,6 +778,11 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
                     log_query,
                     (user_id, workspace_db, username, external_db["database"], target_table,
                      change_type, rows_added + rows_updated, session_id, 0.0, 0.0, len(source_rows), len(col_list)),
+                )
+                print(
+                    f"[Step 3/4] Table '{target_table}' {change_type} "
+                    f"(+{rows_added} added, ~{rows_updated} updated, -{rows_removed} removed)",
+                    flush=True,
                 )
 
             target_cursor.execute("SET FOREIGN_KEY_CHECKS=1")
