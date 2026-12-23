@@ -325,7 +325,7 @@ def init_sync_scheduler(scheduler):
         scheduler.add_job(
             func=check_and_log_sync_schedules,
             trigger="interval",
-            minutes=1,
+            minutes=15,
             id="ws_sync_heartbeat",
             replace_existing=True,
             max_instances=1,
@@ -598,6 +598,10 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
         source_conn.autocommit = True
     elif db_type == "mssql":
         source_conn, tunnel = _connect_mssql_pyodbc(external_db)
+        try:
+            source_conn.timeout = 120
+        except Exception:
+            pass
     else:
         db_host = external_db["host"]
         db_port = int(external_db.get("port") or 3306)
@@ -661,6 +665,10 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
             target_cursor.execute("SHOW TABLES")
             existing_target_tables = {t[0] for t in target_cursor.fetchall()}
             target_cursor.execute("SET FOREIGN_KEY_CHECKS=0")
+            try:
+                target_cursor.execute("SET SESSION lock_wait_timeout = 30")
+            except Exception:
+                pass
 
             log_query = f"""
                 INSERT INTO `{MYSQL_CONFIG["database"]}`.external_db_sync_log
@@ -681,10 +689,14 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
                 source_col_str = get_quoted_columns(col_list, db_type)
                 target_col_str = get_target_quoted_columns(col_list)
 
-                print(f"[Step 3/4] Checking table '{target_table}'...", flush=True)
-                source_cursor.execute(f"SELECT {source_col_str} FROM {get_source_table_select_name(table_name, db_type)}")
+                print(f"[Step 3/4] Checking table '{target_table}' (fetching source)...", flush=True)
+                select_table_expr = get_source_table_select_name(table_name, db_type)
+                if db_type == "mssql":
+                    select_table_expr = f"{select_table_expr} WITH (NOLOCK)"
+                source_cursor.execute(f"SELECT {source_col_str} FROM {select_table_expr}")
                 source_rows = source_cursor.fetchall()
                 total_existing_rows += len(source_rows)
+                print(f"[Step 3/4] Table '{target_table}': fetched {len(source_rows)} source rows, diffing...", flush=True)
 
                 source_keys = [_row_to_key_tuple(r) for r in source_rows]
 
