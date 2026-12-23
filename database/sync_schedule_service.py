@@ -10,6 +10,7 @@ Manages:
       update Knowledge Graph -> update Vector Store -> refresh Summary cache
 """
 
+import gc
 import json
 import re
 import threading
@@ -689,34 +690,40 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
                 source_col_str = get_quoted_columns(col_list, db_type)
                 target_col_str = get_target_quoted_columns(col_list)
 
-                print(f"[Step 3/4] Checking table '{target_table}' (fetching source)...", flush=True)
+                print(f"[Step 3/4] Checking table '{target_table}' (streaming source)...", flush=True)
                 select_table_expr = get_source_table_select_name(table_name, db_type)
                 if db_type == "mssql":
                     select_table_expr = f"{select_table_expr} WITH (NOLOCK)"
-                source_cursor.execute(f"SELECT {source_col_str} FROM {select_table_expr}")
-                source_rows = source_cursor.fetchall()
-                total_existing_rows += len(source_rows)
-                print(f"[Step 3/4] Table '{target_table}': fetched {len(source_rows)} source rows, diffing...", flush=True)
-
-                source_keys = [_row_to_key_tuple(r) for r in source_rows]
+                source_select_sql = f"SELECT {source_col_str} FROM {select_table_expr}"
 
                 if target_table not in existing_target_tables:
                     create_sql = _build_create_table_sql(source_cursor, table_name, target_table, db_type, active_schema)
                     target_cursor.execute(create_sql)
-                    cleaned_rows = [clean_row(r, col_types) for r in source_rows]
-                    _batch_insert_rows(target_cursor, target_table, target_col_str, cleaned_rows)
+                    source_cursor.execute(source_select_sql)
+                    source_row_count = 0
+                    after_sample = []
+                    while True:
+                        chunk = source_cursor.fetchmany(5000)
+                        if not chunk:
+                            break
+                        source_row_count += len(chunk)
+                        if len(after_sample) < 25:
+                            for r in chunk[: 25 - len(after_sample)]:
+                                after_sample.append(_key_tuple_to_dict(_row_to_key_tuple(r), col_list))
+                        cleaned_chunk = [clean_row(r, col_types) for r in chunk]
+                        _batch_insert_rows(target_cursor, target_table, target_col_str, cleaned_chunk)
 
+                    total_existing_rows += source_row_count
                     metadata_changed = True
-                    total_added += len(source_rows)
+                    total_added += source_row_count
                     tables_updated.append(target_table)
 
-                    after_sample = [_key_tuple_to_dict(k, col_list) for k in source_keys[:25]]
                     snapshots.append({
                         "table_name": target_table,
                         "change_type": "NEW_TABLE",
                         "before_row_count": 0,
-                        "after_row_count": len(source_rows),
-                        "rows_added": len(source_rows),
+                        "after_row_count": source_row_count,
+                        "rows_added": source_row_count,
                         "rows_updated": 0,
                         "rows_removed": 0,
                         "before_sample": [],
@@ -725,34 +732,57 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
                     target_cursor.execute(
                         log_query,
                         (user_id, workspace_db, username, external_db["database"], target_table,
-                         "NEW_TABLE", len(source_rows), session_id, 0.0, 0.0, len(source_rows), len(col_list)),
+                         "NEW_TABLE", source_row_count, session_id, 0.0, 0.0, source_row_count, len(col_list)),
                     )
-                    print(f"[Step 3/4] Table '{target_table}' NEW_TABLE (+{len(source_rows)} rows)", flush=True)
+                    print(f"[Step 3/4] Table '{target_table}' NEW_TABLE (+{source_row_count} rows)", flush=True)
                     continue
 
-                # Table exists — inspect columns & rows for incremental / update / schema diff
+                # Stream source rows in chunks using 64-bit hashes to keep memory low
+                source_cursor.execute(source_select_sql)
+                source_counter = Counter()
+                source_row_count = 0
+                while True:
+                    chunk = source_cursor.fetchmany(10000)
+                    if not chunk:
+                        break
+                    source_row_count += len(chunk)
+                    source_counter.update(hash(_row_to_key_tuple(r)) for r in chunk)
+
+                total_existing_rows += source_row_count
+                print(f"[Step 3/4] Table '{target_table}': streamed {source_row_count} source rows, diffing...", flush=True)
+
+                # Table exists — inspect columns & stream target rows for diff
                 target_cursor.execute(f"SHOW COLUMNS FROM `{target_table}`")
                 target_cols = [c[0] for c in target_cursor.fetchall()]
                 schema_changed = (target_cols != col_list)
 
                 target_col_select = get_target_quoted_columns(target_cols)
-                target_cursor.execute(f"SELECT {target_col_select} FROM `{target_table}`")
-                target_rows = target_cursor.fetchall()
+                target_select_sql = f"SELECT {target_col_select} FROM `{target_table}`"
+                target_cursor.execute(target_select_sql)
+                target_counter = Counter()
+                target_row_count = 0
+                while True:
+                    chunk = target_cursor.fetchmany(10000)
+                    if not chunk:
+                        break
+                    target_row_count += len(chunk)
+                    target_counter.update(hash(_row_to_key_tuple(r)) for r in chunk)
 
-                target_keys = [_row_to_key_tuple(r) for r in target_rows]
+                removed_hashes = target_counter - source_counter
+                added_hashes = source_counter - target_counter
+                del source_counter, target_counter
 
-                source_counter = Counter(source_keys)
-                target_counter = Counter(target_keys)
-                removed_keys = list((target_counter - source_counter).elements())
-                added_keys = list((source_counter - target_counter).elements())
-
-                if not schema_changed and not removed_keys and not added_keys:
-                    print(f"[Step 3/4] Table '{target_table}' up to date ({len(source_rows)} rows)", flush=True)
+                if not schema_changed and not removed_hashes and not added_hashes:
+                    print(f"[Step 3/4] Table '{target_table}' up to date ({source_row_count} rows)", flush=True)
+                    if source_row_count > 50000:
+                        gc.collect()
                     continue
 
-                rows_updated = min(len(removed_keys), len(added_keys))
-                rows_added = max(0, len(added_keys) - len(removed_keys))
-                rows_removed = max(0, len(removed_keys) - len(added_keys))
+                removed_count = sum(removed_hashes.values())
+                added_count = sum(added_hashes.values())
+                rows_updated = min(removed_count, added_count)
+                rows_added = max(0, added_count - removed_count)
+                rows_removed = max(0, removed_count - added_count)
 
                 total_added += rows_added
                 total_updated += rows_updated
@@ -762,8 +792,21 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
                 tables_updated.append(target_table)
 
                 change_type = "SCHEMA_CHANGE" if schema_changed else "DATA_UPDATE"
-                before_sample = [_key_tuple_to_dict(k, target_cols) for k in removed_keys[:25]]
-                after_sample = [_key_tuple_to_dict(k, col_list) for k in added_keys[:25]]
+
+                before_sample = []
+                if removed_hashes:
+                    removed_set = set(removed_hashes.keys())
+                    target_cursor.execute(target_select_sql)
+                    while len(before_sample) < 25:
+                        chunk = target_cursor.fetchmany(10000)
+                        if not chunk:
+                            break
+                        for r in chunk:
+                            kt = _row_to_key_tuple(r)
+                            if hash(kt) in removed_set:
+                                before_sample.append(_key_tuple_to_dict(kt, target_cols))
+                                if len(before_sample) >= 25:
+                                    break
 
                 if schema_changed:
                     target_cursor.execute(f"DROP TABLE IF EXISTS `{target_table}`")
@@ -772,14 +815,31 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
                 else:
                     target_cursor.execute(f"TRUNCATE TABLE `{target_table}`")
 
-                cleaned_rows = [clean_row(r, col_types) for r in source_rows]
-                _batch_insert_rows(target_cursor, target_table, target_col_str, cleaned_rows)
+                after_sample = []
+                added_set = set(added_hashes.keys()) if added_hashes else set()
+                source_cursor.execute(source_select_sql)
+                while True:
+                    chunk = source_cursor.fetchmany(5000)
+                    if not chunk:
+                        break
+                    if added_set and len(after_sample) < 25:
+                        for r in chunk:
+                            kt = _row_to_key_tuple(r)
+                            if hash(kt) in added_set:
+                                after_sample.append(_key_tuple_to_dict(kt, col_list))
+                                if len(after_sample) >= 25:
+                                    break
+                    cleaned_chunk = [clean_row(r, col_types) for r in chunk]
+                    _batch_insert_rows(target_cursor, target_table, target_col_str, cleaned_chunk)
+
+                if source_row_count > 50000:
+                    gc.collect()
 
                 snapshots.append({
                     "table_name": target_table,
                     "change_type": change_type,
-                    "before_row_count": len(target_rows),
-                    "after_row_count": len(source_rows),
+                    "before_row_count": target_row_count,
+                    "after_row_count": source_row_count,
                     "rows_added": rows_added,
                     "rows_updated": rows_updated,
                     "rows_removed": rows_removed,
@@ -789,7 +849,7 @@ def _sync_connection_with_diff_and_snapshots(user_id: int, connection_id: int, s
                 target_cursor.execute(
                     log_query,
                     (user_id, workspace_db, username, external_db["database"], target_table,
-                     change_type, rows_added + rows_updated, session_id, 0.0, 0.0, len(source_rows), len(col_list)),
+                     change_type, rows_added + rows_updated, session_id, 0.0, 0.0, source_row_count, len(col_list)),
                 )
                 print(
                     f"[Step 3/4] Table '{target_table}' {change_type} "
